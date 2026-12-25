@@ -1,0 +1,83 @@
+<resources>
+    <string name="app_name">ExhiPlayer</string>
+    <string name="empty_player">添加 FTP 视频源</string>
+    <string name="waiting_for_videos">等待视频同步</string>
+    <string name="empty_directory">目录中没有可播放的视频</string>
+    <string name="playlist">播放列表</string>
+    <string name="settings">设置</string>
+    <string name="sync">同步</string>
+    <string name="cancel_sync">取消同步</string>
+    <string name="mute">静音</string>
+    <string name="unmute">恢复声音</string>
+    <string name="not_configured">请在设置中填写 FTP 服务器和视频目录。</string>
+    <string name="connecting">正在连接 FTP…</string>
+    <string name="testing">正在测试 FTP 连接…</string>
+    <string name="source_format">FTP · %1$s</string>
+    <string name="video_count">%1$d 个视频</string>
+    <string name="playing_position">第 %1$d 个，共 %2$d 个视频</string>
+    <string name="sync_done">同步完成 · %1$d 个视频</string>
+    <string name="sync_cancelled">已取消同步</string>
+    <string name="sync_error">同步失败 · %1$s</string>
+    <string name="test_ok">连接成功 · 找到 %1$d 个视频</string>
+    <string name="test_error">连接测试失败 · %1$s</string>
+    <string name="cancelling">正在取消…</string>
+    <string name="cached_status">已加载 %1$d 个本地视频</string>
+    <string name="ready_to_sync">点击同步，获取服务器目录中的视频。</string>
+    <string name="sync_file">下载 %1$d/%2$d · %3$s</string>
+    <string name="sync_reuse">检查 %1$d/%2$d · %3$s</string>
+    <string name="sync_download_detail">%1$s  /  %2$s</string>
+    <string name="playback_error">无法播放 · %1$s</string>
+    <string name="playback_skipped">已跳过无法播放的视频 · %1$s</string>
+    <string name="failed_video">播放失败 · %1$s</string>
+    <string name="back">返回</string>
+    <string name="ftp_settings">FTP 连接</string>
+    <string name="loop_settings">循环播放</string>
+    <string name="ftp_host">服务器地址</string>
+    <string name="ftp_host_hint">例如 192.168.1.20</string>
+    <string name="ftp_port">端口</string>
+    <string name="ftp_user">用户名</string>
+    <string name="ftp_user_hint">留空使用匿名登录</string>
+    <string name="ftp_password">密码</string>
+    <string name="ftp_directory">视频目录</string>
+    <string name="ftp_directory_hint">例如 /videos</string>
+    <string name="ftp_encoding">文件名编码</string>
+    <string name="loop_mode">循环方式</string>
+    <string name="play_order">播放顺序</string>
+    <string name="autoplay">加载后自动播放</string>
+    <string name="startup_sync">打开应用时自动同步</string>
+    <string name="sync_settings">同步设置</string>
+    <string name="periodic_sync">定时同步</string>
+    <string name="sync_minutes">同步间隔（分钟）</string>
+    <string name="sync_minutes_invalid">请输入 1 到 1440 分钟。</string>
+    <string name="periodic_sync_note">在播放界面或全屏播放时定期检查 FTP 目录。</string>
+    <string name="current_video_retiring">此视频播完后将使用更新后的列表</string>
+    <string name="stay_awake">播放时保持屏幕常亮</string>
+    <string name="test_connection">测试连接</string>
+    <string name="save">保存</string>
+    <string name="host_invalid">请输入主机名或 IP 地址，端口请单独填写。</string>
+    <string name="port_invalid">请输入 1 到 65535 之间的端口。</string>
+    <string name="ftp_field_invalid">FTP 配置不能包含换行或控制字符。</string>
+    <string name="save_failed">无法保存设置，请重试。</string>
+    <string name="credential_failed">无法读取保存的密码，请在设置中重新输入。</string>
+    <string name="ftp_directory_note">同步指定目录下的文件，支持离线循环播放已同步的视频。</string>
+    <string name="settings_busy">视频同步完成后可以测试连接或保存设置。</string>
+    <string name="dns_error">无法解析服务器地址。</string>
+    <string name="timeout_error">FTP 连接或数据传输超时。</string>
+    <string name="connection_refused">无法连接服务器，请检查网络、地址和端口。</string>
+    <string name="transfer_error">FTP 传输或本地写入失败，请检查连接和可用空间。</string>
+
+    <string-array name="repeat_modes">
+        <item>列表循环</item>
+        <item>单片循环</item>
+        <item>播完停止</item>
+    </string-array>
+    <string-array name="play_orders">
+        <item>文件名升序</item>
+        <item>文件名降序</item>
+        <item>随机播放</item>
+    </string-array>
+    <string-array name="ftp_encodings">
+        <item>UTF-8</item>
+        <item>GB18030</item>
+    </string-array>
+</resources>
