@@ -23,8 +23,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Date;
-import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -42,6 +42,9 @@ final class FtpLibrary {
     record Catalog(String sourceId, List<Video> videos) {
         static final Catalog EMPTY = new Catalog("", List.of());
     }
+    record CacheState(Catalog catalog, Catalog pending, boolean automaticSyncPaused) {
+        static final CacheState EMPTY = new CacheState(Catalog.EMPTY, Catalog.EMPTY, false);
+    }
     record Directory(String path, List<String> children, List<String> videos) {
         boolean isRoot() {
             return "/".equals(path) || "\\".equals(path) || path.matches("[a-zA-Z]:[/\\\\]?");
@@ -52,6 +55,10 @@ final class FtpLibrary {
 
     interface Progress {
         void update(int index, int count, String name, boolean reused, long bytes, long size);
+    }
+
+    interface QueueUpdate {
+        void update(Catalog catalog, List<Video> removed);
     }
 
     static final class Operation {
@@ -99,30 +106,32 @@ final class FtpLibrary {
         return new File(videos, video.localName());
     }
 
-    Catalog load() {
+    CacheState loadState() {
         synchronized (MANIFEST_LOCK) {
-            return readManifest();
+            try {
+                JSONObject json = new JSONObject(new String(manifest.readFully(), StandardCharsets.UTF_8));
+                return new CacheState(readCatalog(json), readCatalog(json.optJSONObject("pending")),
+                        json.optBoolean("automaticSyncPaused"));
+            } catch (IOException | JSONException exception) {
+                return CacheState.EMPTY;
+            }
         }
     }
 
-    private Catalog readManifest() {
-        try {
-            JSONObject json = new JSONObject(new String(manifest.readFully(), StandardCharsets.UTF_8));
-            JSONArray entries = json.getJSONArray("videos");
-            List<Video> available = new ArrayList<>();
-            for (int index = 0; index < entries.length(); index++) {
-                JSONObject entry = entries.getJSONObject(index);
-                String local = entry.getString("local");
-                if (!local.matches("[0-9a-f-]{36}\\.video")) continue;
-                Video video = new Video(entry.getString("name"), local,
-                        entry.getLong("size"), entry.getLong("modified"));
-                File stored = file(video);
-                if (stored.isFile() && stored.length() == video.size()) available.add(video);
-            }
-            return new Catalog(json.getString("source"), List.copyOf(available));
-        } catch (IOException | JSONException exception) {
-            return Catalog.EMPTY;
+    private Catalog readCatalog(JSONObject json) throws JSONException {
+        if (json == null) return Catalog.EMPTY;
+        JSONArray entries = json.getJSONArray("videos");
+        List<Video> available = new ArrayList<>();
+        for (int index = 0; index < entries.length(); index++) {
+            JSONObject entry = entries.getJSONObject(index);
+            String local = entry.getString("local");
+            if (!local.matches("[0-9a-f-]{36}\\.video")) continue;
+            Video video = new Video(entry.getString("name"), local,
+                    entry.getLong("size"), entry.getLong("modified"));
+            File stored = file(video);
+            if (stored.isFile() && stored.length() == video.size()) available.add(video);
         }
+        return new Catalog(json.getString("source"), List.copyOf(available));
     }
 
     Directory browse(Settings.Source login, String currentPath, String entry, Operation operation)
@@ -162,96 +171,147 @@ final class FtpLibrary {
         return List.copyOf(sorted);
     }
 
-    File newPreviewFile() {
-        return new File(previews, UUID.randomUUID() + ".video");
-    }
-
-    void downloadPreview(Settings.Source source, String name, File destination, Operation operation,
-                         FileProgress progress) throws IOException {
+    File loadPreview(Settings.Source source, String name, Operation operation,
+                     FileProgress progress) throws IOException {
         operation.check();
         if (!isEntryName(name)) throw new Failure("无效的视频文件名。");
-        if (!previews.isDirectory() && !previews.mkdirs()) {
-            throw new Failure("无法创建预览缓存目录。");
-        }
-        // Reclaim incomplete previews left behind if Android stopped the app during a download.
-        File[] staleFiles = previews.listFiles();
-        if (staleFiles != null) {
-            long cutoff = System.currentTimeMillis() - Duration.ofDays(1).toMillis();
-            for (File stale : staleFiles) {
-                if (stale.isFile() && stale.lastModified() < cutoff) stale.delete();
-            }
-        }
+        CacheState cache = loadState();
+        String sourceId = source.id();
+        Map<String, Video> published = videosByName(cache.catalog(), sourceId);
+        Map<String, Video> pending = videosByName(cache.pending(), sourceId);
         FTPClient ftp = logIn(source, operation);
         try {
             changeDirectory(ftp, source.directory());
-            operation.check();
-            String sizeReply = ftp.getSize(name);
-            long size = -1;
-            if (sizeReply != null) {
-                try {
-                    size = Long.parseLong(sizeReply.trim());
-                } catch (NumberFormatException ignored) {
-                    // Some servers do not report a usable size.
+            for (RemoteVideo remote : list(ftp, operation)) {
+                if (remote.name().equals(name)) {
+                    Video video = reusableVideo(remote, pending, published);
+                    if (video == null) {
+                        video = downloadAndRemember(ftp, remote, cache, sourceId, pending, operation, progress);
+                    }
+                    return file(video);
                 }
             }
-            downloadWithRetry(ftp, new RemoteVideo(name, size, 0), destination, operation, progress);
+            throw new Failure("此视频已不在当前 FTP 目录中。");
         } finally {
             disconnect(ftp);
         }
     }
 
-    Catalog sync(Settings.Source source, Operation operation, Progress progress) throws IOException {
-        Catalog previous = load();
-        if (!videos.isDirectory() && !videos.mkdirs()) {
-            throw new Failure("无法创建本地视频目录。");
-        }
-        Map<String, Video> reusable = new HashMap<>();
-        if (source.id().equals(previous.sourceId())) {
-            for (Video video : previous.videos()) reusable.put(video.name(), video);
-        }
+    Catalog sync(Settings.Source source, Operation operation, Progress progress,
+                 QueueUpdate queueUpdate) throws IOException {
+        CacheState cache = loadState();
+        String sourceId = source.id();
+        Map<String, Video> published = videosByName(cache.catalog(), sourceId);
+        Map<String, Video> pending = videosByName(cache.pending(), sourceId);
 
         FTPClient ftp = logIn(source, operation);
         List<Video> result = new ArrayList<>();
-        List<File> downloaded = new ArrayList<>();
-        boolean committed = false;
         try {
             changeDirectory(ftp, source.directory());
             List<RemoteVideo> remoteVideos = list(ftp, operation);
+            operation.check();
+            Set<String> available = new HashSet<>();
+            for (RemoteVideo remote : remoteVideos) available.add(remote.name());
+            List<Video> removed = new ArrayList<>();
+            removeMissing(published, available, removed);
+            removeMissing(pending, available, removed);
+            if (!removed.isEmpty()) {
+                Catalog visible = sourceId.equals(cache.catalog().sourceId())
+                        ? new Catalog(sourceId, List.copyOf(published.values())) : cache.catalog();
+                cache = new CacheState(visible, new Catalog(sourceId, List.copyOf(pending.values())),
+                        cache.automaticSyncPaused());
+                save(cache);
+                queueUpdate.update(visible, List.copyOf(removed));
+            }
+
             for (int index = 0; index < remoteVideos.size(); index++) {
                 operation.check();
                 RemoteVideo remote = remoteVideos.get(index);
-                Video cached = reusable.get(remote.name());
+                Video cached = reusableVideo(remote, pending, published);
                 int number = index + 1;
                 int count = remoteVideos.size();
-                if (cached != null && remote.modified() > 0
-                        && cached.modified() == remote.modified() && cached.size() == remote.size()) {
+                if (cached != null) {
                     progress.update(number, count, remote.name(), true, cached.size(), cached.size());
-                    result.add(cached);
                 } else {
-                    File destination = new File(videos, UUID.randomUUID() + ".video");
-                    downloadWithRetry(ftp, remote, destination, operation,
+                    cached = downloadAndRemember(ftp, remote, cache, sourceId, pending, operation,
                             (bytes, size) -> progress.update(number, count, remote.name(), false, bytes, size));
-                    downloaded.add(destination);
-                    result.add(new Video(remote.name(), destination.getName(), destination.length(),
-                            remote.modified()));
+                }
+                result.add(cached);
+                if (!published.containsKey(cached.name())) {
+                    // New videos are ready to play even while the rest of the directory is downloading.
+                    published.put(cached.name(), cached);
+                    pending.remove(cached.name());
+                    Catalog visible = new Catalog(sourceId, List.copyOf(published.values()));
+                    cache = new CacheState(visible, new Catalog(sourceId, List.copyOf(pending.values())),
+                            cache.automaticSyncPaused());
+                    save(cache);
+                    queueUpdate.update(visible, List.of());
                 }
             }
             operation.check();
-            Catalog catalog = new Catalog(source.id(), List.copyOf(result));
-            save(catalog);
-            committed = true;
+            Catalog catalog = new Catalog(sourceId, List.copyOf(result));
+            save(new CacheState(catalog, Catalog.EMPTY, false));
             return catalog;
         } finally {
             disconnect(ftp);
-            if (!committed) {
-                for (File file : downloaded) file.delete();
+        }
+    }
+
+    private static void removeMissing(Map<String, Video> videos, Set<String> available, List<Video> removed) {
+        Iterator<Video> entries = videos.values().iterator();
+        while (entries.hasNext()) {
+            Video video = entries.next();
+            if (!available.contains(video.name())) {
+                removed.add(video);
+                entries.remove();
             }
+        }
+    }
+
+    private static Map<String, Video> videosByName(Catalog catalog, String sourceId) {
+        Map<String, Video> byName = new LinkedHashMap<>();
+        if (sourceId.equals(catalog.sourceId())) {
+            for (Video video : catalog.videos()) byName.put(video.name(), video);
+        }
+        return byName;
+    }
+
+    private static Video reusableVideo(RemoteVideo remote, Map<String, Video> pending, Map<String, Video> published) {
+        Video candidate = pending.get(remote.name());
+        if (sameFile(remote, candidate)) return candidate;
+        candidate = published.get(remote.name());
+        return sameFile(remote, candidate) ? candidate : null;
+    }
+
+    private static boolean sameFile(RemoteVideo remote, Video cached) {
+        return cached != null && remote.size() == cached.size()
+                && (remote.modified() <= 0 || remote.modified() == cached.modified());
+    }
+
+    private Video downloadAndRemember(FTPClient ftp, RemoteVideo remote, CacheState cache, String sourceId,
+                                      Map<String, Video> pending, Operation operation, FileProgress progress)
+            throws IOException {
+        if (!videos.isDirectory() && !videos.mkdirs()) {
+            throw new Failure("无法创建本地视频目录。");
+        }
+        File destination = new File(videos, UUID.randomUUID() + ".video");
+        boolean recorded = false;
+        try {
+            downloadWithRetry(ftp, remote, destination, operation, progress);
+            operation.check();
+            Video video = new Video(remote.name(), destination.getName(), destination.length(), remote.modified());
+            pending.put(video.name(), video);
+            Catalog staged = new Catalog(sourceId, List.copyOf(pending.values()));
+            save(new CacheState(cache.catalog(), staged, cache.automaticSyncPaused()));
+            recorded = true;
+            return video;
+        } finally {
+            if (!recorded) destination.delete();
         }
     }
 
     void prune(Catalog visible, String playingFile) {
-        Set<String> names = new HashSet<>();
-        for (Video video : load().videos()) names.add(video.localName());
+        Set<String> names = retainedFiles(loadState());
         for (Video video : visible.videos()) names.add(video.localName());
         names.add(playingFile);
         File[] files = videos.listFiles();
@@ -259,6 +319,40 @@ final class FtpLibrary {
         for (File file : files) {
             if (file.isFile() && !names.contains(file.getName())) file.delete();
         }
+    }
+
+    void deleteUnreferenced(List<Video> removed, String playingFile) {
+        synchronized (MANIFEST_LOCK) {
+            Set<String> retained = retainedFiles(loadState());
+            retained.add(playingFile);
+            for (Video video : removed) {
+                if (!retained.contains(video.localName())) file(video).delete();
+            }
+        }
+    }
+
+    private static Set<String> retainedFiles(CacheState cache) {
+        Set<String> names = new HashSet<>();
+        for (Video video : cache.catalog().videos()) names.add(video.localName());
+        for (Video video : cache.pending().videos()) names.add(video.localName());
+        return names;
+    }
+
+    boolean clearVideos() throws IOException {
+        save(new CacheState(Catalog.EMPTY, Catalog.EMPTY, true));
+        boolean videosRemoved = deleteFiles(videos);
+        boolean previewsRemoved = deleteFiles(previews);
+        return videosRemoved && previewsRemoved;
+    }
+
+    private static boolean deleteFiles(File folder) {
+        File[] files = folder.listFiles();
+        if (files == null) return !folder.exists();
+        boolean success = true;
+        for (File file : files) {
+            if (file.isFile() && !file.delete() && file.exists()) success = false;
+        }
+        return success;
     }
 
     private static FTPClient logIn(Settings.Source source, Operation operation) throws IOException {
@@ -342,7 +436,7 @@ final class FtpLibrary {
             String name = file.getName();
             Date timestamp = file.getTimestamp() == null ? null : file.getTimestamp().getTime();
             long modified = timestamp == null ? 0 : timestamp.getTime();
-            if (preciseMtime) {
+            if (preciseMtime || modified <= 0) {
                 operation.check();
                 Instant timestampFromServer = ftp.mdtmInstant(name);
                 if (timestampFromServer != null) modified = timestampFromServer.toEpochMilli();
@@ -422,20 +516,12 @@ final class FtpLibrary {
         }
     }
 
-    private void save(Catalog catalog) throws IOException {
-        JSONObject json = new JSONObject();
+    private void save(CacheState cache) throws IOException {
+        JSONObject json;
         try {
-            json.put("source", catalog.sourceId());
-            JSONArray entries = new JSONArray();
-            for (Video video : catalog.videos()) {
-                JSONObject entry = new JSONObject();
-                entry.put("name", video.name());
-                entry.put("local", video.localName());
-                entry.put("size", video.size());
-                entry.put("modified", video.modified());
-                entries.put(entry);
-            }
-            json.put("videos", entries);
+            json = serializeCatalog(cache.catalog());
+            json.put("pending", serializeCatalog(cache.pending()));
+            json.put("automaticSyncPaused", cache.automaticSyncPaused());
         } catch (JSONException exception) {
             throw new IOException(exception);
         }
@@ -451,6 +537,21 @@ final class FtpLibrary {
                 throw exception;
             }
         }
+    }
+
+    private static JSONObject serializeCatalog(Catalog catalog) throws JSONException {
+        JSONObject json = new JSONObject();
+        json.put("source", catalog.sourceId());
+        JSONArray entries = new JSONArray();
+        for (Video video : catalog.videos()) {
+            JSONObject entry = new JSONObject();
+            entry.put("name", video.name());
+            entry.put("local", video.localName());
+            entry.put("size", video.size());
+            entry.put("modified", video.modified());
+            entries.put(entry);
+        }
+        return json.put("videos", entries);
     }
 
     private static void disconnect(FTPClient ftp) {

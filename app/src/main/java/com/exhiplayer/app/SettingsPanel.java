@@ -46,8 +46,10 @@ final class SettingsPanel extends LinearLayout {
     private final TextView syncMinutes;
     private final int savedSyncMinutes;
     private final TextView status;
+    private final TextView cleanupStatus;
     private Settings.Source selectedSource;
     final Button browse;
+    final Button clearVideos;
     final Button save;
     final Button back;
 
@@ -151,6 +153,14 @@ final class SettingsPanel extends LinearLayout {
         });
         Ui.gap(sync, 10);
         sync.addView(Ui.text(context, context.getText(R.string.periodic_sync_note), 13, Ui.MUTED, false));
+        Ui.gap(sync, 12);
+        clearVideos = Ui.button(context, R.string.clear_local_videos, false);
+        sync.addView(clearVideos, WRAP, WRAP);
+        cleanupStatus = Ui.text(context, "", 13, Ui.MUTED, false);
+        cleanupStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        cleanupStatus.setVisibility(GONE);
+        Ui.vPadding(cleanupStatus, 0, 8, 0);
+        sync.addView(cleanupStatus, MATCH, WRAP);
 
         LinearLayout footer = Ui.row(context);
         Ui.vPadding(footer, horizontal, 4, television ? vertical : 12);
@@ -158,7 +168,7 @@ final class SettingsPanel extends LinearLayout {
         footer.addView(save, MATCH, WRAP);
         addView(footer, MATCH, WRAP);
         if (television) {
-            for (Button button : new Button[] {back, browse, save}) {
+            for (Button button : new Button[] {back, browse, clearVideos, save}) {
                 button.setId(View.generateViewId());
                 button.setFocusable(true);
                 button.setTextSize(16);
@@ -170,18 +180,19 @@ final class SettingsPanel extends LinearLayout {
             username.setNextFocusRightId(password.getId());
             password.setNextFocusLeftId(username.getId());
             // ScrollView consumes arrow navigation before the window can reach the fixed footer.
-            browse.setOnKeyListener((view, key, event) -> moveToSave(key, event));
-            syncMinutes.setOnKeyListener((view, key, event) -> moveToSave(key, event));
+            browse.setOnKeyListener((view, key, event) -> focusBelow(save, key, event));
+            syncMinutes.setOnKeyListener((view, key, event) -> focusBelow(clearVideos, key, event));
             periodicSync.setOnKeyListener((view, key, event) ->
-                    !periodicSync.isChecked() && moveToSave(key, event));
+                    !periodicSync.isChecked() && focusBelow(clearVideos, key, event));
+            clearVideos.setOnKeyListener((view, key, event) -> focusBelow(save, key, event));
         } else {
             requestFocus();
         }
     }
 
-    private boolean moveToSave(int key, KeyEvent event) {
+    private boolean focusBelow(View target, int key, KeyEvent event) {
         if (key != KeyEvent.KEYCODE_DPAD_DOWN) return false;
-        if (event.getAction() == KeyEvent.ACTION_DOWN) save.requestFocus();
+        if (event.getAction() == KeyEvent.ACTION_DOWN) target.requestFocus();
         return true;
     }
 
@@ -278,6 +289,25 @@ final class SettingsPanel extends LinearLayout {
         if (television && !message.isEmpty() && browse.hasFocus()) {
             status.post(() -> status.requestRectangleOnScreen(
                     new Rect(0, 0, status.getWidth(), status.getHeight())));
+        }
+    }
+
+    void showCleanupStatus(String message, boolean error) {
+        cleanupStatus.setText(message);
+        cleanupStatus.setTextColor(error ? Ui.ERROR : Ui.MUTED);
+        cleanupStatus.setVisibility(VISIBLE);
+        if (television && clearVideos.hasFocus()) {
+            cleanupStatus.post(() -> cleanupStatus.requestRectangleOnScreen(
+                    new Rect(0, 0, cleanupStatus.getWidth(), cleanupStatus.getHeight())));
+        }
+    }
+
+    void setCleanupEnabled(boolean enabled) {
+        if (television) {
+            clearVideos.setClickable(enabled);
+            clearVideos.setAlpha(enabled ? 1 : 0.55f);
+        } else {
+            clearVideos.setEnabled(enabled);
         }
     }
 

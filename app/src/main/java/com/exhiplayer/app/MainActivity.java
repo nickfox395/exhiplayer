@@ -1,5 +1,7 @@
 package com.exhiplayer.app;
 
+import android.app.AlertDialog;
+
 import android.content.Context;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
@@ -53,10 +55,11 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 public final class MainActivity extends ComponentActivity {
-    private record DirectoryPreview(FtpVideoPreview view, FtpLibrary.Operation request, File file,
+    private record DirectoryPreview(FtpVideoPreview view, FtpLibrary.Operation request,
                                     int directoryRow, boolean restoreMain, boolean resumeMain) {}
 
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
+    private static final ExecutorService FILE_CLEANUP = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable periodicSync = this::startSync;
     private final Set<String> failedVideos = new HashSet<>();
@@ -66,6 +69,8 @@ public final class MainActivity extends ComponentActivity {
     private FtpLibrary.Catalog catalog = FtpLibrary.Catalog.EMPTY;
     private FtpLibrary.Operation operation;
     private boolean syncing;
+    private boolean clearing;
+    private boolean automaticSyncPaused;
     private boolean credentialsUnavailable;
     private FrameLayout root;
     private PlayerScreen screen;
@@ -97,7 +102,9 @@ public final class MainActivity extends ComponentActivity {
         config = loaded.config();
         credentialsUnavailable = loaded.credentialError();
         library = new FtpLibrary(this);
-        catalog = library.load();
+        FtpLibrary.CacheState cache = library.loadState();
+        catalog = cache.catalog();
+        automaticSyncPaused = cache.automaticSyncPaused();
 
         root = new FrameLayout(this) {
             @Override public boolean dispatchKeyEvent(KeyEvent event) {
@@ -160,6 +167,8 @@ public final class MainActivity extends ComponentActivity {
         refreshSource();
         if (credentialsUnavailable) {
             status(getString(R.string.credential_failed), true);
+        } else if (config.source().configured() && automaticSyncPaused) {
+            status(getString(R.string.local_videos_cleared), false);
         } else if (config.source().configured() && config.startupSync()) {
             startSync();
         } else if (!queue.isEmpty()) {
@@ -204,7 +213,7 @@ public final class MainActivity extends ComponentActivity {
         screen.playerView.setPlayer(player);
         applyPlaybackSettings();
         updateMute();
-        bindQueue();
+        if (!clearing) bindQueue();
         scheduleSync();
     }
 
@@ -306,7 +315,11 @@ public final class MainActivity extends ComponentActivity {
         else panel.requestFocus();
         panel.browse.setOnClickListener(view -> openDirectoryBrowser());
         panel.save.setOnClickListener(view -> saveSettings(false));
+        panel.clearVideos.setOnClickListener(view -> confirmClearVideos());
         panel.setBusy(operation != null);
+        panel.setCleanupEnabled(operation == null || syncing);
+        if (clearing) panel.showCleanupStatus(getString(R.string.clearing_local_videos), false);
+        else if (automaticSyncPaused) panel.showCleanupStatus(getString(R.string.local_videos_cleared), false);
         if (syncing) panel.showStatus(getString(R.string.settings_busy), false);
         else if (credentialsUnavailable) panel.showStatus(getString(R.string.credential_failed), true);
     }
@@ -408,7 +421,6 @@ public final class MainActivity extends ComponentActivity {
         if (preview != null || operation != null || directoryPanel == null || directoryPanel.current() == null) return;
         Settings.Source source = directoryPanel.login.withDirectory(directoryPanel.current().path());
         FtpLibrary.Operation request = new FtpLibrary.Operation();
-        File file = library.newPreviewFile();
         FtpVideoPreview view = new FtpVideoPreview(this, filename, television, this::updateAwake);
         boolean restoreMain = player != null && player.getPlaybackState() != Player.STATE_IDLE;
         boolean resumeMain = restoreMain && player.getPlayWhenReady()
@@ -419,7 +431,7 @@ public final class MainActivity extends ComponentActivity {
             player.stop();
         }
 
-        DirectoryPreview opening = new DirectoryPreview(view, request, file, row, restoreMain, resumeMain);
+        DirectoryPreview opening = new DirectoryPreview(view, request, row, restoreMain, resumeMain);
         preview = opening;
         operation = request;
         directoryPanel.setVisibility(View.INVISIBLE);
@@ -432,7 +444,7 @@ public final class MainActivity extends ComponentActivity {
 
         WORKER.execute(() -> {
             try {
-                library.downloadPreview(source, filename, file, request, (bytes, size) ->
+                File file = library.loadPreview(source, filename, request, (bytes, size) ->
                         main.post(() -> {
                             if (preview == opening && operation == request) view.showProgress(bytes, size);
                         }));
@@ -461,7 +473,7 @@ public final class MainActivity extends ComponentActivity {
         if (mediaSession != null) mediaSession.setPlayer(player);
         closing.view().release();
         root.removeView(closing.view());
-        WORKER.execute(() -> closing.file().delete());
+        pruneCache();
 
         directoryPanel.setVisibility(View.VISIBLE);
         if (returningToDirectory) {
@@ -484,6 +496,77 @@ public final class MainActivity extends ComponentActivity {
         saveSettings(true);
     }
 
+    private void confirmClearVideos() {
+        if (operation != null && !syncing) return;
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle(R.string.clear_local_videos)
+                .setMessage(R.string.clear_local_videos_confirm)
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.clear_action, (window, action) -> clearLocalVideos())
+                .create();
+        if (television) {
+            dialog.setOnShowListener(window -> {
+                Ui.showRemoteFocus(dialog.getButton(AlertDialog.BUTTON_POSITIVE), 8);
+                Ui.showRemoteFocus(dialog.getButton(AlertDialog.BUTTON_NEGATIVE), 8);
+                dialog.getButton(AlertDialog.BUTTON_NEGATIVE).requestFocus();
+            });
+        }
+        dialog.show();
+    }
+
+    private void clearLocalVideos() {
+        if (operation != null && !syncing) return;
+        if (operation != null) operation.cancel();
+        main.removeCallbacks(periodicSync);
+        FtpLibrary.Operation request = new FtpLibrary.Operation();
+        operation = request;
+        syncing = false;
+        clearing = true;
+        capturePlayback();
+        if (player != null) {
+            player.pause();
+            player.stop();
+            player.clearMediaItems();
+        }
+        refreshSource();
+        String message = getString(R.string.clearing_local_videos);
+        if (panel != null) {
+            panel.showStatus("", false);
+            panel.showCleanupStatus(message, false);
+        }
+        screen.showStatus(message, "", -1, true, false);
+
+        WORKER.execute(() -> {
+            try {
+                boolean removed = library.clearVideos();
+                main.post(() -> finishClearVideos(request, true, removed));
+            } catch (IOException exception) {
+                main.post(() -> finishClearVideos(request, false, false));
+            }
+        });
+    }
+
+    private void finishClearVideos(FtpLibrary.Operation request, boolean clearedCatalog, boolean removed) {
+        if (operation != request || isDestroyed()) return;
+        if (clearedCatalog) automaticSyncPaused = true;
+        if (!complete(request)) return;
+        if (clearedCatalog) {
+            catalog = FtpLibrary.Catalog.EMPTY;
+            resumeVideo = "";
+            resumePosition = 0;
+            resumePlaying = false;
+            screen.showPlaybackError("");
+            rebuildQueue(false);
+            refreshSource();
+        } else {
+            bindQueue();
+        }
+        String message = getString(removed ? R.string.local_videos_cleared
+                : clearedCatalog ? R.string.local_videos_partially_cleared : R.string.clear_local_videos_failed);
+        status(message, !removed);
+        if (panel != null) panel.showCleanupStatus(message, !removed);
+    }
+
     private void startSync() {
         if (operation != null || !config.source().configured()) return;
         if (credentialsUnavailable) {
@@ -501,13 +584,15 @@ public final class MainActivity extends ComponentActivity {
             try {
                 FtpLibrary.Catalog result = library.sync(source, request,
                         (index, count, name, reused, bytes, size) -> main.post(() ->
-                                showSyncProgress(request, index, count, name, reused, bytes, size)));
+                                showSyncProgress(request, index, count, name, reused, bytes, size)),
+                        (visible, removed) -> main.post(() -> applyDirectoryScan(request, visible, removed)));
                 main.post(() -> syncFinished(request, result));
             } catch (IOException | RuntimeException exception) {
                 main.post(() -> {
                     if (!complete(request)) return;
                     if (request.cancelled()) status(getString(R.string.sync_cancelled), false);
                     else status(getString(R.string.sync_error, connectionError(exception)), true);
+                    pruneCache();
                 });
             }
         });
@@ -523,7 +608,21 @@ public final class MainActivity extends ComponentActivity {
                 detail, percent, true, false);
     }
 
+    private void applyDirectoryScan(FtpLibrary.Operation request, FtpLibrary.Catalog visible,
+                                    List<FtpLibrary.Video> removed) {
+        if (operation != request || isDestroyed()) return;
+        catalog = visible;
+        rebuildQueue(true);
+        refreshSource();
+        if (!removed.isEmpty()) {
+            String playingFile = currentMediaId();
+            FILE_CLEANUP.execute(() -> library.deleteUnreferenced(removed, playingFile));
+        }
+    }
+
     private void syncFinished(FtpLibrary.Operation request, FtpLibrary.Catalog result) {
+        if (operation != request || isDestroyed()) return;
+        automaticSyncPaused = false;
         if (!complete(request)) return;
         catalog = result;
         rebuildQueue(true);
@@ -544,6 +643,7 @@ public final class MainActivity extends ComponentActivity {
         if (syncing && panel != null) panel.showStatus("", false);
         operation = null;
         syncing = false;
+        clearing = false;
         refreshSource();
         scheduleSync();
         return true;
@@ -552,7 +652,7 @@ public final class MainActivity extends ComponentActivity {
     private void scheduleSync() {
         main.removeCallbacks(periodicSync);
         if (player != null && panel == null && operation == null && config.periodicSync()
-                && config.source().configured() && !credentialsUnavailable) {
+                && config.source().configured() && !credentialsUnavailable && !automaticSyncPaused) {
             main.postDelayed(periodicSync, TimeUnit.MINUTES.toMillis(config.syncMinutes()));
         }
     }
@@ -569,7 +669,10 @@ public final class MainActivity extends ComponentActivity {
         } else {
             screen.sync.setEnabled(canSync);
         }
-        if (panel != null) panel.setBusy(operation != null);
+        if (panel != null) {
+            panel.setBusy(operation != null);
+            panel.setCleanupEnabled(operation == null || syncing);
+        }
     }
 
     private void status(String message, boolean error) {
@@ -695,8 +798,9 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void removeFinishedVideo() {
-        if (player == null || retiringVideo == null) return;
-        String id = retiringVideo.localName();
+        if (clearing || player == null || retiringVideo == null) return;
+        FtpLibrary.Video finished = retiringVideo;
+        String id = finished.localName();
         boolean stillCurrent = id.equals(currentMediaId());
         if (stillCurrent && player.getPlaybackState() != Player.STATE_ENDED
                 && player.getPlayerError() == null) return;
@@ -707,6 +811,8 @@ public final class MainActivity extends ComponentActivity {
         if (position != C.INDEX_UNSET) player.removeMediaItem(position);
         applyPlaybackSettings();
         refreshQueue();
+        String playingFile = currentMediaId();
+        FILE_CLEANUP.execute(() -> library.deleteUnreferenced(List.of(finished), playingFile));
         pruneCache();
     }
 
