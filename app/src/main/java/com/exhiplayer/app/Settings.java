@@ -18,6 +18,10 @@ final class Settings {
             return !host.isEmpty();
         }
 
+        Source withDirectory(String path) {
+            return new Source(host, port, username, password, path, encoding);
+        }
+
         String id() {
             return String.join("\n", host.toLowerCase(Locale.ROOT), Integer.toString(port),
                     username, directory, encoding);

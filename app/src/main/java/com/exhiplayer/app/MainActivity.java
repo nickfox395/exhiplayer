@@ -66,6 +66,7 @@ public final class MainActivity extends ComponentActivity {
     private FrameLayout root;
     private PlayerScreen screen;
     private SettingsPanel panel;
+    private FtpDirectoryPanel directoryPanel;
     private ExoPlayer player;
     private MediaSession mediaSession;
     private List<FtpLibrary.Video> queue = List.of();
@@ -128,7 +129,8 @@ public final class MainActivity extends ComponentActivity {
         }
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                if (panel != null) closeSettings();
+                if (directoryPanel != null) closeDirectoryBrowser();
+                else if (panel != null) closeSettings();
                 else if (television && screen.remoteControlsOpen()) {
                     screen.setRemoteControls(false, fullscreen, true);
                 } else if (fullscreen) setFullscreen(false);
@@ -287,21 +289,20 @@ public final class MainActivity extends ComponentActivity {
     private void openSettings() {
         if (panel != null) return;
         main.removeCallbacks(periodicSync);
-        panel = new SettingsPanel(this, config, television, this::closeSettings);
+        panel = new SettingsPanel(this, config, television, !credentialsUnavailable, this::closeSettings);
         root.addView(panel);
         screen.setVisibility(View.INVISIBLE);
         if (television) panel.back.requestFocus();
         else panel.requestFocus();
-        panel.test.setOnClickListener(view -> testConnection());
-        panel.save.setOnClickListener(view -> saveSettings());
+        panel.browse.setOnClickListener(view -> openDirectoryBrowser());
+        panel.save.setOnClickListener(view -> saveSettings(false));
         panel.setBusy(operation != null);
         if (syncing) panel.showStatus(getString(R.string.settings_busy), false);
         else if (credentialsUnavailable) panel.showStatus(getString(R.string.credential_failed), true);
     }
 
     private void closeSettings() {
-        InputMethodManager keyboard = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
-        if (keyboard != null) keyboard.hideSoftInputFromWindow(panel.getWindowToken(), 0);
+        hideSettingsKeyboard();
         root.removeView(panel);
         panel = null;
         screen.setVisibility(View.VISIBLE);
@@ -309,7 +310,12 @@ public final class MainActivity extends ComponentActivity {
         scheduleSync();
     }
 
-    private void saveSettings() {
+    private void hideSettingsKeyboard() {
+        InputMethodManager keyboard = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+        if (keyboard != null) keyboard.hideSoftInputFromWindow(panel.getWindowToken(), 0);
+    }
+
+    private void saveSettings(boolean directoryConfirmed) {
         if (operation != null) return;
         Settings.Config updated = panel.read();
         if (updated == null) return;
@@ -327,36 +333,70 @@ public final class MainActivity extends ComponentActivity {
         rebuildQueue(!libraryChanged);
         applyPlaybackSettings();
         refreshSource();
-        if (sourceChanged) startSync();
+        if (sourceChanged || directoryConfirmed) startSync();
     }
 
-    private void testConnection() {
+    private void openDirectoryBrowser() {
         if (operation != null) return;
-        Settings.Config candidate = panel.readForTest();
-        if (candidate == null) return;
-        SettingsPanel requestingPanel = panel;
+        Settings.Source login = panel.readLogin();
+        if (login == null) return;
+        hideSettingsKeyboard();
+        FtpDirectoryPanel browser = new FtpDirectoryPanel(this, login, television);
+        directoryPanel = browser;
+        browser.back.setOnClickListener(view -> closeDirectoryBrowser());
+        browser.up.setOnClickListener(view -> loadDirectory(".."));
+        browser.confirm.setOnClickListener(view -> confirmDirectory());
+        browser.folders.setOnItemClickListener((parent, row, index, id) ->
+                loadDirectory((String) parent.getItemAtPosition(index)));
+        panel.setVisibility(View.INVISIBLE);
+        root.addView(browser);
+        if (television) browser.back.requestFocus();
+        loadDirectory(null);
+    }
+
+    private void loadDirectory(String entry) {
+        if (directoryPanel == null || operation != null) return;
+        FtpDirectoryPanel requester = directoryPanel;
+        FtpLibrary.Directory current = requester.current();
+        String path = current == null ? null : current.path();
         FtpLibrary.Operation request = new FtpLibrary.Operation();
         operation = request;
-        panel.setBusy(true);
-        panel.showStatus(getString(R.string.testing), false);
+        requester.showLoading();
         refreshSource();
         WORKER.execute(() -> {
             try {
-                int count = library.test(candidate.source(), request);
-                main.post(() -> showTestResult(request, requestingPanel,
-                        getString(R.string.test_ok, count), false));
+                FtpLibrary.Directory result = library.browse(requester.login, path, entry, request);
+                main.post(() -> {
+                    if (complete(request) && directoryPanel == requester) requester.showDirectory(result);
+                });
             } catch (IOException | RuntimeException exception) {
-                main.post(() -> showTestResult(request, requestingPanel,
-                        getString(R.string.test_error, connectionError(exception)), true));
+                main.post(() -> {
+                    if (complete(request) && directoryPanel == requester) {
+                        requester.showError(connectionError(exception));
+                    }
+                });
             }
         });
     }
 
-    private void showTestResult(FtpLibrary.Operation request, SettingsPanel requester,
-                                String message, boolean error) {
-        if (!complete(request)) return;
-        if (panel == requester) panel.showStatus(message, error);
-        if (panel != null && panel != requester) panel.showStatus("", false);
+    private void closeDirectoryBrowser() {
+        if (operation != null) {
+            operation.cancel();
+            operation = null;
+        }
+        root.removeView(directoryPanel);
+        directoryPanel = null;
+        panel.setVisibility(View.VISIBLE);
+        if (television) panel.browse.requestFocus();
+        refreshSource();
+    }
+
+    private void confirmDirectory() {
+        if (directoryPanel == null || operation != null || directoryPanel.current() == null) return;
+        Settings.Source selected = directoryPanel.login.withDirectory(directoryPanel.current().path());
+        closeDirectoryBrowser();
+        panel.selectDirectory(selected);
+        saveSettings(true);
     }
 
     private void startSync() {

@@ -4,13 +4,17 @@ import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Rect;
+import android.text.Editable;
 import android.text.InputType;
+import android.text.TextUtils;
+import android.text.TextWatcher;
 import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -41,12 +45,14 @@ final class SettingsPanel extends LinearLayout {
     private final Switch periodicSync;
     private final TextView syncMinutes;
     private final int savedSyncMinutes;
-    private final TextView testStatus;
-    final Button test;
+    private final TextView status;
+    private Settings.Source selectedSource;
+    final Button browse;
     final Button save;
     final Button back;
 
-    SettingsPanel(Context context, Settings.Config config, boolean television, Runnable goBack) {
+    SettingsPanel(Context context, Settings.Config config, boolean television,
+                  boolean savedLoginAvailable, Runnable goBack) {
         super(context);
         this.television = television;
         setOrientation(VERTICAL);
@@ -83,6 +89,7 @@ final class SettingsPanel extends LinearLayout {
         }
         LinearLayout ftp = section(connection, R.string.ftp_settings);
         Settings.Source source = config.source();
+        if (savedLoginAvailable && source.configured()) selectedSource = source;
         LinearLayout address = Ui.row(context);
         LinearLayout hostCell = Ui.column(context);
         LinearLayout portCell = Ui.column(context);
@@ -106,19 +113,22 @@ final class SettingsPanel extends LinearLayout {
                         | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         password = input(passwordCell, R.string.ftp_password, 0, source.password(),
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        directory = input(ftp, R.string.ftp_directory, R.string.ftp_directory_hint, source.directory(),
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         encoding = spinner(ftp, R.string.ftp_encoding, R.array.ftp_encodings,
                 "GB18030".equals(source.encoding()) ? 1 : 0);
-        Ui.gap(ftp, 10);
-        ftp.addView(Ui.text(context, context.getText(R.string.ftp_directory_note), 13, Ui.MUTED, false));
+        label(ftp, R.string.ftp_directory);
+        directory = Ui.text(context, "", 16, Ui.TITLE, false);
+        directory.setMaxLines(2);
+        directory.setEllipsize(TextUtils.TruncateAt.END);
+        ftp.addView(directory, MATCH, WRAP);
         Ui.gap(ftp, 12);
-        test = Ui.button(context, R.string.test_connection, false);
-        ftp.addView(test, WRAP, WRAP);
-        testStatus = Ui.text(context, "", 13, Ui.MUTED, false);
-        testStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
-        testStatus.setVisibility(GONE);
-        ftp.addView(testStatus, MATCH, WRAP);
+        browse = Ui.button(context, R.string.ftp_login_and_browse, false);
+        ftp.addView(browse, WRAP, WRAP);
+        status = Ui.text(context, "", 13, Ui.MUTED, false);
+        status.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        status.setVisibility(GONE);
+        ftp.addView(status, MATCH, WRAP);
+        watchLoginEdits();
+        updateDirectory();
 
         if (!television) Ui.gap(playbackAndSync, 14);
         LinearLayout playback = section(playbackAndSync, R.string.loop_settings);
@@ -148,7 +158,7 @@ final class SettingsPanel extends LinearLayout {
         footer.addView(save, MATCH, WRAP);
         addView(footer, MATCH, WRAP);
         if (television) {
-            for (Button button : new Button[] {back, test, save}) {
+            for (Button button : new Button[] {back, browse, save}) {
                 button.setId(View.generateViewId());
                 button.setFocusable(true);
                 button.setTextSize(16);
@@ -160,7 +170,7 @@ final class SettingsPanel extends LinearLayout {
             username.setNextFocusRightId(password.getId());
             password.setNextFocusLeftId(username.getId());
             // ScrollView consumes arrow navigation before the window can reach the fixed footer.
-            test.setOnKeyListener((view, key, event) -> moveToSave(key, event));
+            browse.setOnKeyListener((view, key, event) -> moveToSave(key, event));
             syncMinutes.setOnKeyListener((view, key, event) -> moveToSave(key, event));
             periodicSync.setOnKeyListener((view, key, event) ->
                     !periodicSync.isChecked() && moveToSave(key, event));
@@ -176,14 +186,34 @@ final class SettingsPanel extends LinearLayout {
     }
 
     Settings.Config read() {
-        return read(true);
+        Settings.Source login = readLogin(true);
+        if (login == null) return null;
+        if (!hasDirectory(login)) {
+            if (television) browse.requestFocus();
+            showStatus(getContext().getString(R.string.ftp_select_directory_required), true);
+            return null;
+        }
+        int minutes = savedSyncMinutes;
+        if (periodicSync.isChecked()) {
+            try {
+                minutes = Integer.parseInt(syncMinutes.getText().toString().trim());
+            } catch (NumberFormatException exception) {
+                return invalid(syncMinutes, R.string.sync_minutes_invalid, true);
+            }
+            if (minutes < 1 || minutes > Settings.MAX_SYNC_MINUTES) {
+                return invalid(syncMinutes, R.string.sync_minutes_invalid, true);
+            }
+        }
+        return new Settings.Config(selectedSource, Settings.Repeat.values()[repeat.getSelectedItemPosition()],
+                Settings.Order.values()[order.getSelectedItemPosition()], autoplay.isChecked(),
+                startupSync.isChecked(), stayAwake.isChecked(), periodicSync.isChecked(), minutes);
     }
 
-    Settings.Config readForTest() {
-        return read(false);
+    Settings.Source readLogin() {
+        return readLogin(true);
     }
 
-    private Settings.Config read(boolean validateSchedule) {
+    private Settings.Source readLogin(boolean validation) {
         String hostname = host.getText().toString().trim();
         if (hostname.startsWith("[") && hostname.endsWith("]")) {
             hostname = hostname.substring(1, hostname.length() - 1);
@@ -191,58 +221,74 @@ final class SettingsPanel extends LinearLayout {
         if (hostname.isEmpty() || hasControlCharacters(hostname) || hostname.matches(".*\\s.*")
                 || hostname.contains("/") || hostname.contains("\\") || hostname.contains("@")
                 || (hostname.indexOf(':') >= 0 && hostname.indexOf(':') == hostname.lastIndexOf(':'))) {
-            return invalid(host, R.string.host_invalid);
+            return invalid(host, R.string.host_invalid, validation);
         }
         int number;
         try {
             number = Integer.parseInt(port.getText().toString().trim());
         } catch (NumberFormatException exception) {
-            return invalid(port, R.string.port_invalid);
+            return invalid(port, R.string.port_invalid, validation);
         }
-        if (number < 1 || number > 65535) return invalid(port, R.string.port_invalid);
+        if (number < 1 || number > 65535) return invalid(port, R.string.port_invalid, validation);
         String user = username.getText().toString().trim();
         String pass = password.getText().toString();
-        String path = directory.getText().toString();
-        if (hasControlCharacters(user)) return invalid(username, R.string.ftp_field_invalid);
-        if (hasControlCharacters(pass)) return invalid(password, R.string.ftp_field_invalid);
-        if (hasControlCharacters(path)) return invalid(directory, R.string.ftp_field_invalid);
-        int minutes = savedSyncMinutes;
-        if (validateSchedule && periodicSync.isChecked()) {
-            try {
-                minutes = Integer.parseInt(syncMinutes.getText().toString().trim());
-            } catch (NumberFormatException exception) {
-                return invalid(syncMinutes, R.string.sync_minutes_invalid);
-            }
-            if (minutes < 1 || minutes > Settings.MAX_SYNC_MINUTES) {
-                return invalid(syncMinutes, R.string.sync_minutes_invalid);
-            }
-        }
-        Settings.Source source = new Settings.Source(hostname, number, user.isEmpty() ? "anonymous" : user,
-                pass, path.isEmpty() ? "/" : path, encoding.getSelectedItem().toString());
-        return new Settings.Config(source, Settings.Repeat.values()[repeat.getSelectedItemPosition()],
-                Settings.Order.values()[order.getSelectedItemPosition()], autoplay.isChecked(),
-                startupSync.isChecked(), stayAwake.isChecked(), periodicSync.isChecked(), minutes);
+        if (hasControlCharacters(user)) return invalid(username, R.string.ftp_field_invalid, validation);
+        if (hasControlCharacters(pass)) return invalid(password, R.string.ftp_field_invalid, validation);
+        return new Settings.Source(hostname, number, user.isEmpty() ? "anonymous" : user,
+                pass, "", encoding.getSelectedItemPosition() == 1 ? "GB18030" : "UTF-8");
     }
 
-    void showStatus(String status, boolean error) {
-        testStatus.setText(status);
-        testStatus.setTextColor(error ? Ui.ERROR : Ui.MUTED);
-        testStatus.setVisibility(status.isEmpty() ? GONE : VISIBLE);
-        Ui.vPadding(testStatus, 0, 8, 0);
-        if (television && !status.isEmpty() && test.hasFocus()) {
-            testStatus.post(() -> testStatus.requestRectangleOnScreen(
-                    new Rect(0, 0, testStatus.getWidth(), testStatus.getHeight())));
+    void selectDirectory(Settings.Source source) {
+        selectedSource = source;
+        updateDirectory();
+    }
+
+    private boolean hasDirectory(Settings.Source login) {
+        return selectedSource != null && selectedSource.withDirectory("").equals(login);
+    }
+
+    private void updateDirectory() {
+        directory.setText(hasDirectory(readLogin(false)) ? selectedSource.directory()
+                : getContext().getText(R.string.ftp_directory_unselected));
+    }
+
+    private void watchLoginEdits() {
+        TextWatcher watcher = new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence text, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable text) { updateDirectory(); }
+        };
+        host.addTextChangedListener(watcher);
+        port.addTextChangedListener(watcher);
+        username.addTextChangedListener(watcher);
+        password.addTextChangedListener(watcher);
+        encoding.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                updateDirectory();
+            }
+            @Override public void onNothingSelected(AdapterView<?> parent) {}
+        });
+    }
+
+    void showStatus(String message, boolean error) {
+        status.setText(message);
+        status.setTextColor(error ? Ui.ERROR : Ui.MUTED);
+        status.setVisibility(message.isEmpty() ? GONE : VISIBLE);
+        Ui.vPadding(status, 0, 8, 0);
+        if (television && !message.isEmpty() && browse.hasFocus()) {
+            status.post(() -> status.requestRectangleOnScreen(
+                    new Rect(0, 0, status.getWidth(), status.getHeight())));
         }
     }
 
     void setBusy(boolean busy) {
         if (television) {
-            test.setClickable(!busy);
+            browse.setClickable(!busy);
             save.setClickable(!busy);
-            test.setAlpha(busy ? 0.55f : 1);
+            browse.setAlpha(busy ? 0.55f : 1);
             save.setAlpha(busy ? 0.55f : 1);
         } else {
-            test.setEnabled(!busy);
+            browse.setEnabled(!busy);
             save.setEnabled(!busy);
         }
     }
@@ -279,7 +325,7 @@ final class SettingsPanel extends LinearLayout {
         edit.setSingleLine(true);
         if (television) {
             edit.setGravity(Gravity.CENTER_VERTICAL);
-            edit.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            edit.setEllipsize(TextUtils.TruncateAt.END);
             boolean secret = (type & InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_PASSWORD;
             if (secret) edit.setTransformationMethod(PasswordTransformationMethod.getInstance());
             edit.setFocusable(true);
@@ -371,9 +417,11 @@ final class SettingsPanel extends LinearLayout {
         return toggle;
     }
 
-    private Settings.Config invalid(TextView field, int message) {
-        field.setError(getContext().getText(message));
-        field.requestFocus();
+    private <T> T invalid(TextView field, int message, boolean showError) {
+        if (showError) {
+            field.setError(getContext().getText(message));
+            field.requestFocus();
+        }
         return null;
     }
 

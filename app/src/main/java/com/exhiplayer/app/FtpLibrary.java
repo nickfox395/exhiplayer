@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -41,6 +42,12 @@ final class FtpLibrary {
     record Catalog(String sourceId, List<Video> videos) {
         static final Catalog EMPTY = new Catalog("", List.of());
     }
+    record Directory(String path, List<String> children, int videoCount) {
+        boolean isRoot() {
+            return "/".equals(path) || "\\".equals(path) || path.matches("[a-zA-Z]:[/\\\\]?");
+        }
+    }
+    private record Listing(FTPFile[] files, boolean usedList) {}
     private record RemoteVideo(String name, long size, long modified) {}
 
     interface Progress {
@@ -116,10 +123,34 @@ final class FtpLibrary {
         }
     }
 
-    int test(Settings.Source source, Operation operation) throws IOException {
-        FTPClient ftp = connect(source, operation);
+    Directory browse(Settings.Source login, String currentPath, String entry, Operation operation)
+            throws IOException {
+        FTPClient ftp = logIn(login, operation);
         try {
-            return list(ftp, operation).size();
+            if (currentPath != null) changeDirectory(ftp, currentPath);
+            operation.check();
+            if ("..".equals(entry)) {
+                if (!ftp.changeToParentDirectory() && !ftp.changeWorkingDirectory("..")) {
+                    throw new Failure("无法打开上一级目录（" + ftp.getReplyCode() + "）。");
+                }
+            } else if (entry != null) {
+                changeDirectory(ftp, entry);
+            }
+            operation.check();
+            String path = ftp.printWorkingDirectory();
+            if (!isFtpArgument(path)) throw new Failure("FTP 服务器没有返回可用的目录路径。");
+            Set<String> folders = new HashSet<>();
+            Set<String> videosInDirectory = new HashSet<>();
+            for (FTPFile file : readListing(ftp, operation).files()) {
+                if (file == null) continue;
+                String name = file.getName();
+                if (!isEntryName(name)) continue;
+                if (file.isDirectory()) folders.add(name);
+                else if (isVideo(file)) videosInDirectory.add(name);
+            }
+            List<String> sorted = new ArrayList<>(folders);
+            sorted.sort(String.CASE_INSENSITIVE_ORDER.thenComparing(Comparator.naturalOrder()));
+            return new Directory(path, List.copyOf(sorted), videosInDirectory.size());
         } finally {
             disconnect(ftp);
         }
@@ -135,11 +166,12 @@ final class FtpLibrary {
             for (Video video : previous.videos()) reusable.put(video.name(), video);
         }
 
-        FTPClient ftp = connect(source, operation);
+        FTPClient ftp = logIn(source, operation);
         List<Video> result = new ArrayList<>();
         List<File> downloaded = new ArrayList<>();
         boolean committed = false;
         try {
+            changeDirectory(ftp, source.directory());
             List<RemoteVideo> remoteVideos = list(ftp, operation);
             for (int index = 0; index < remoteVideos.size(); index++) {
                 operation.check();
@@ -183,7 +215,7 @@ final class FtpLibrary {
         }
     }
 
-    private static FTPClient connect(Settings.Source source, Operation operation) throws IOException {
+    private static FTPClient logIn(Settings.Source source, Operation operation) throws IOException {
         operation.check();
         FTPClient ftp = new FTPClient();
         ftp.setConnectTimeout(TIMEOUT);
@@ -209,9 +241,6 @@ final class FtpLibrary {
             // Request UTF-8 from servers that require an explicit opt-in.
             if ("UTF-8".equals(source.encoding())) ftp.sendCommand("OPTS", "UTF8 ON");
             operation.check();
-            if (!ftp.changeWorkingDirectory(source.directory())) {
-                throw new Failure("无法打开视频目录，请检查路径和读取权限（" + ftp.getReplyCode() + "）。");
-            }
             connected = true;
             return ftp;
         } finally {
@@ -219,7 +248,33 @@ final class FtpLibrary {
         }
     }
 
-    private static List<RemoteVideo> list(FTPClient ftp, Operation operation) throws IOException {
+    private static void changeDirectory(FTPClient ftp, String directory) throws IOException {
+        if (!isFtpArgument(directory) || !ftp.changeWorkingDirectory(directory)) {
+            throw new Failure("无法打开 FTP 目录，请检查路径和读取权限（" + ftp.getReplyCode() + "）。");
+        }
+    }
+
+    private static boolean isFtpArgument(String value) {
+        if (value == null || value.isEmpty()) return false;
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (character == '\r' || character == '\n' || character == '\0') return false;
+        }
+        return true;
+    }
+
+    private static boolean isEntryName(String name) {
+        return isFtpArgument(name) && !name.contains("/") && !".".equals(name) && !"..".equals(name);
+    }
+
+    private static boolean isVideo(FTPFile file) {
+        String name = file.getName();
+        if (!file.isFile() || file.getSize() == 0 || !isEntryName(name)) return false;
+        int dot = name.lastIndexOf('.');
+        return dot >= 0 && VIDEO_EXTENSIONS.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT));
+    }
+
+    private static Listing readListing(FTPClient ftp, Operation operation) throws IOException {
         operation.check();
         FTPFile[] files = ftp.mlistDir();
         operation.check();
@@ -229,16 +284,16 @@ final class FtpLibrary {
             throw new Failure("无法读取 FTP 文件列表（" + ftp.getReplyCode() + "）。");
         }
         operation.check();
-        boolean preciseMtime = usedList && ftp.hasFeature("MDTM");
+        return new Listing(files, usedList);
+    }
+
+    private static List<RemoteVideo> list(FTPClient ftp, Operation operation) throws IOException {
+        Listing listing = readListing(ftp, operation);
+        boolean preciseMtime = listing.usedList() && ftp.hasFeature("MDTM");
         Map<String, RemoteVideo> entries = new LinkedHashMap<>();
-        for (FTPFile file : files) {
+        for (FTPFile file : listing.files()) {
+            if (file == null || !isVideo(file)) continue;
             String name = file.getName();
-            if (!file.isFile() || file.getSize() == 0 || name == null || name.contains("/")
-                    || name.contains("\r") || name.contains("\n") || name.contains("\0")) continue;
-            int dot = name.lastIndexOf('.');
-            if (dot < 0 || !VIDEO_EXTENSIONS.contains(name.substring(dot + 1).toLowerCase(Locale.ROOT))) {
-                continue;
-            }
             Date timestamp = file.getTimestamp() == null ? null : file.getTimestamp().getTime();
             long modified = timestamp == null ? 0 : timestamp.getTime();
             if (preciseMtime) {
