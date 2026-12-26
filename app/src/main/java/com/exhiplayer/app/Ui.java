@@ -4,8 +4,13 @@ import android.content.Context;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.LayerDrawable;
 import android.graphics.drawable.RippleDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.os.Build;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -70,6 +75,28 @@ final class Ui {
         button.setStateListAnimator(null);
         button.setBackground(ripple(context, primary ? ACCENT : CARD, primary ? 0 : OUTLINE, 12));
         return button;
+    }
+
+    static void showRemoteFocus(View view, int radius) {
+        StateListDrawable states = new StateListDrawable();
+        states.addState(new int[] {android.R.attr.state_focused}, focusBorder(view.getContext(), radius));
+        states.addState(new int[] {}, new ColorDrawable(Color.TRANSPARENT));
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) view.setDefaultFocusHighlightEnabled(false);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            Drawable foreground = view.getForeground();
+            view.setForeground(foreground == null ? states
+                    : new LayerDrawable(new Drawable[] {foreground, states}));
+        } else {
+            Drawable background = view.getBackground();
+            view.setBackground(background == null ? states
+                    : new LayerDrawable(new Drawable[] {background, states}));
+        }
+    }
+
+    static GradientDrawable focusBorder(Context context, int radius) {
+        GradientDrawable drawable = box(context, 0x1AFFFFFF, 0, radius);
+        drawable.setStroke(dp(context, 3), Color.WHITE);
+        return drawable;
     }
 
     static GradientDrawable box(Context context, int color, int stroke, int radius) {

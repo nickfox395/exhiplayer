@@ -9,6 +9,7 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewParent;
 import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -19,6 +20,8 @@ import android.widget.ProgressBar;
 import android.widget.TextView;
 
 import androidx.core.view.ViewCompat;
+import androidx.annotation.OptIn;
+import androidx.media3.common.util.UnstableApi;
 import androidx.media3.ui.PlayerView;
 
 import java.util.List;
@@ -34,7 +37,10 @@ final class PlayerScreen extends LinearLayout {
     final Button settings;
     final Button mute;
     final Button addSource;
+    final Button controls;
+    final Button fullscreenAction;
     final ListView playlist;
+    private final boolean television;
     private final TextView source;
     private final TextView emptyTitle;
     private final TextView currentTitle;
@@ -55,16 +61,19 @@ final class PlayerScreen extends LinearLayout {
     private String selected = "";
     private List<FtpLibrary.Video> queue = List.of();
     private Set<String> failures = Set.of();
+    private boolean remoteControls;
 
-    PlayerScreen(Context context) {
+    PlayerScreen(Context context, boolean television) {
         super(context);
+        this.television = television;
         setOrientation(VERTICAL);
         setBackgroundColor(Ui.PAGE);
 
         header = Ui.row(context);
         Ui.vPadding(header, 16, 9, 12);
         LinearLayout brand = Ui.column(context);
-        TextView title = Ui.text(context, context.getText(R.string.app_name), 23, Ui.TITLE, true);
+        TextView title = Ui.text(context, context.getText(R.string.app_name),
+                television ? 28 : 23, Ui.TITLE, true);
         title.setSingleLine();
         title.setEllipsize(TextUtils.TruncateAt.END);
         brand.addView(title, MATCH, WRAP);
@@ -108,7 +117,7 @@ final class PlayerScreen extends LinearLayout {
         empty.addView(addSource, WRAP, WRAP);
         video.addView(empty, MATCH, MATCH);
 
-        metadata = Ui.row(context);
+        metadata = television ? Ui.column(context) : Ui.row(context);
         Ui.vPadding(metadata, 2, 5, 0);
         LinearLayout now = Ui.column(context);
         currentTitle = Ui.text(context, "", 17, Ui.TITLE, true);
@@ -117,10 +126,26 @@ final class PlayerScreen extends LinearLayout {
         now.addView(currentTitle, MATCH, WRAP);
         currentPosition = Ui.text(context, "", 12, Ui.MUTED, false);
         now.addView(currentPosition, MATCH, WRAP);
-        metadata.addView(now, new LayoutParams(0, WRAP, 1));
-        Ui.gap(metadata, 7);
+        LinearLayout actions = metadata;
+        if (television) {
+            metadata.addView(now, MATCH, WRAP);
+            Ui.gap(metadata, 6);
+            actions = Ui.row(context);
+            metadata.addView(actions, MATCH, WRAP);
+        } else {
+            metadata.addView(now, new LayoutParams(0, WRAP, 1));
+            Ui.gap(metadata, 7);
+        }
+        controls = Ui.button(context, R.string.playback_controls, false);
+        fullscreenAction = Ui.button(context, R.string.fullscreen, false);
+        if (television) {
+            actions.addView(controls, WRAP, WRAP);
+            Ui.gap(actions, 8);
+            actions.addView(fullscreenAction, WRAP, WRAP);
+            Ui.gap(actions, 8);
+        }
         mute = Ui.button(context, R.string.mute, false);
-        metadata.addView(mute, WRAP, WRAP);
+        actions.addView(mute, WRAP, WRAP);
         stage.addView(metadata, MATCH, WRAP);
         body.addView(stage);
 
@@ -154,7 +179,8 @@ final class PlayerScreen extends LinearLayout {
         listCard.setClipToOutline(true);
         LinearLayout listHeader = Ui.row(context);
         Ui.vPadding(listHeader, 13, 8, 6);
-        TextView listTitle = Ui.text(context, context.getText(R.string.playlist), 16, Ui.TITLE, true);
+        TextView listTitle = Ui.text(context, context.getText(R.string.playlist),
+                television ? 20 : 16, Ui.TITLE, true);
         ViewCompat.setAccessibilityHeading(listTitle, true);
         listHeader.addView(listTitle, new LayoutParams(0, WRAP, 1));
         count = Ui.text(context, "", 12, Ui.MUTED, false);
@@ -169,16 +195,107 @@ final class PlayerScreen extends LinearLayout {
         listCard.addView(playlist, new LayoutParams(MATCH, 0, 1));
         side.addView(listCard, new LayoutParams(MATCH, 0, 1));
         body.addView(side);
+        if (television) prepareRemoteControls();
         arrange(false);
     }
 
+    @OptIn(markerClass = UnstableApi.class)
+    private void prepareRemoteControls() {
+        for (Button button : List.of(settings, sync, addSource, controls, fullscreenAction, mute)) {
+            button.setId(View.generateViewId());
+            button.setFocusable(true);
+            button.setTextSize(16);
+            Ui.showRemoteFocus(button, 12);
+        }
+        settings.setFocusableInTouchMode(true);
+        playlist.setId(View.generateViewId());
+        playlist.setDrawSelectorOnTop(true);
+        playlist.setOnFocusChangeListener((view, focused) -> {
+            if (focused) playlist.setSelector(Ui.focusBorder(getContext(), 8));
+            else playlist.setSelector(android.R.color.transparent);
+        });
+        playlist.setNextFocusUpId(settings.getId());
+        playlist.setNextFocusLeftId(fullscreenAction.getId());
+        controls.setNextFocusUpId(sync.getId());
+        controls.setNextFocusRightId(fullscreenAction.getId());
+        fullscreenAction.setNextFocusLeftId(controls.getId());
+        fullscreenAction.setNextFocusRightId(mute.getId());
+        mute.setNextFocusLeftId(fullscreenAction.getId());
+        mute.setNextFocusRightId(playlist.getId());
+        sync.setNextFocusRightId(settings.getId());
+        settings.setNextFocusLeftId(sync.getId());
+
+        playerView.setControllerAutoShow(false);
+        playerView.setControllerHideOnTouch(false);
+        playerView.setControllerAnimationEnabled(false);
+        playerView.setControllerShowTimeoutMs(0);
+        playerView.hideController();
+        playerView.setFocusable(false);
+        playerView.setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
+        int[] playerActions = {
+                androidx.media3.ui.R.id.exo_prev, androidx.media3.ui.R.id.exo_next,
+                androidx.media3.ui.R.id.exo_rew, androidx.media3.ui.R.id.exo_ffwd,
+                androidx.media3.ui.R.id.exo_rew_with_amount, androidx.media3.ui.R.id.exo_ffwd_with_amount,
+                androidx.media3.ui.R.id.exo_play_pause, androidx.media3.ui.R.id.exo_progress,
+                androidx.media3.ui.R.id.exo_settings, androidx.media3.ui.R.id.exo_fullscreen,
+                androidx.media3.ui.R.id.exo_minimal_fullscreen, androidx.media3.ui.R.id.exo_overflow_show,
+                androidx.media3.ui.R.id.exo_overflow_hide
+        };
+        for (int id : playerActions) {
+            View control = playerView.findViewById(id);
+            if (control != null) Ui.showRemoteFocus(control, 10);
+        }
+        getViewTreeObserver().addOnGlobalFocusChangeListener((oldFocus, newFocus) -> {
+            if (remoteControls && newFocus != null && belongsToPlayer(oldFocus)
+                    && !belongsToPlayer(newFocus)) {
+                setRemoteControls(false, false, false);
+            }
+        });
+    }
+
+    private boolean belongsToPlayer(View view) {
+        for (View current = view; current != null; ) {
+            if (current == playerView) return true;
+            ViewParent parent = current.getParent();
+            current = parent instanceof View ? (View) parent : null;
+        }
+        return false;
+    }
+
+    boolean remoteControlsOpen() {
+        return remoteControls;
+    }
+
+    @OptIn(markerClass = UnstableApi.class)
+    void setRemoteControls(boolean open, boolean fullscreen, boolean restoreFocus) {
+        remoteControls = open;
+        if (open) {
+            playerView.setFocusable(true);
+            playerView.setDescendantFocusability(FOCUS_AFTER_DESCENDANTS);
+            playerView.showController();
+            View play = playerView.findViewById(androidx.media3.ui.R.id.exo_play_pause);
+            if (play == null || !play.requestFocus()) playerView.requestFocus();
+        } else {
+            playerView.setDescendantFocusability(FOCUS_BLOCK_DESCENDANTS);
+            playerView.setFocusable(fullscreen);
+            playerView.hideController();
+            if (restoreFocus) {
+                if (fullscreen) playerView.requestFocus();
+                else if (!controls.requestFocus()) settings.requestFocus();
+            }
+        }
+    }
+
     void arrange(boolean fullscreen) {
-        boolean landscape = getResources().getConfiguration().orientation
+        boolean landscape = television || getResources().getConfiguration().orientation
                 == Configuration.ORIENTATION_LANDSCAPE;
+        int horizontal = television ? Math.max(24, getResources().getConfiguration().screenWidthDp / 20) : 16;
+        int vertical = television ? Math.max(14, getResources().getConfiguration().screenHeightDp / 20) : 12;
         header.setVisibility(fullscreen ? GONE : VISIBLE);
         side.setVisibility(fullscreen ? GONE : VISIBLE);
         metadata.setVisibility(!fullscreen && playerView.getUseController() ? VISIBLE : GONE);
-        Ui.vPadding(body, fullscreen ? 0 : 16, 0, fullscreen ? 0 : 12);
+        Ui.vPadding(header, horizontal, television ? vertical : 9, 12);
+        Ui.vPadding(body, fullscreen ? 0 : horizontal, 0, fullscreen ? 0 : vertical);
         body.setOrientation(landscape && !fullscreen ? HORIZONTAL : VERTICAL);
         body.setGravity(Gravity.TOP);
         video.setClipToOutline(!fullscreen);
@@ -204,14 +321,20 @@ final class PlayerScreen extends LinearLayout {
         emptyTitle.setText(!ftp.configured() ? R.string.empty_player
                 : emptyDirectory && !checking ? R.string.empty_directory : R.string.waiting_for_videos);
         addSource.setVisibility(ftp.configured() ? GONE : VISIBLE);
+        if (television) updateRemoteRoute();
     }
 
     void showQueue(List<FtpLibrary.Video> videos, int index, FtpLibrary.Video retiring,
                    Set<String> failed, boolean fullscreen) {
+        int focusedRow = television && playlist.hasFocus() ? playlist.getSelectedItemPosition() : -1;
+        String focusedName = focusedRow >= 0 && focusedRow < queue.size() ? queue.get(focusedRow).name() : "";
+        boolean queueChanged = !queue.equals(videos);
+        String activeId = index >= 0 && index < videos.size() ? videos.get(index).localName() : "";
+        boolean rowsChanged = queueChanged || !selected.equals(activeId) || !failures.equals(failed);
         queue = videos;
-        failures = failed;
+        failures = Set.copyOf(failed);
         boolean hasCurrent = index >= 0 && index < queue.size();
-        selected = hasCurrent ? queue.get(index).localName() : "";
+        selected = activeId;
         currentTitle.setText(hasCurrent ? queue.get(index).name() : retiring == null ? "" : retiring.name());
         currentPosition.setText(hasCurrent
                 ? getResources().getString(R.string.playing_position, index + 1, queue.size())
@@ -221,7 +344,31 @@ final class PlayerScreen extends LinearLayout {
         empty.setVisibility(hasVideos ? GONE : VISIBLE);
         if (playerView.getUseController() != hasVideos) playerView.setUseController(hasVideos);
         count.setText(getResources().getString(R.string.video_count, queue.size()));
-        rows.notifyDataSetChanged();
+        if (rowsChanged) rows.notifyDataSetChanged();
+        if (television) {
+            updateRemoteRoute();
+            if (queueChanged && focusedRow >= 0 && !queue.isEmpty()) {
+                int target = Math.min(focusedRow, queue.size() - 1);
+                for (int row = 0; row < queue.size(); row++) {
+                    if (queue.get(row).name().equals(focusedName)) {
+                        target = row;
+                        break;
+                    }
+                }
+                playlist.setSelection(target);
+            }
+        }
+    }
+
+    private void updateRemoteRoute() {
+        boolean hasVideos = playerView.getUseController();
+        boolean hasRows = !queue.isEmpty();
+        playlist.setFocusable(hasRows);
+        sync.setNextFocusDownId(hasRows ? playlist.getId()
+                : hasVideos ? controls.getId() : addSource.getId());
+        settings.setNextFocusDownId(sync.getNextFocusDownId());
+        addSource.setNextFocusUpId(settings.getId());
+        if (!hasVideos && remoteControls) setRemoteControls(false, false, false);
     }
 
     void showStatus(String message, String additional, int percent, boolean busy, boolean failed) {
@@ -251,11 +398,11 @@ final class PlayerScreen extends LinearLayout {
             if (recycled == null) {
                 row = Ui.row(context);
                 Ui.padding(row, 9, 4);
-                row.setMinimumHeight(Ui.dp(context, 44));
-                TextView number = Ui.text(context, "", 12, Ui.MUTED, false);
+                row.setMinimumHeight(Ui.dp(context, television ? 54 : 44));
+                TextView number = Ui.text(context, "", television ? 14 : 12, Ui.MUTED, false);
                 number.setTypeface(Typeface.MONOSPACE);
                 row.addView(number, Ui.dp(context, 34), WRAP);
-                TextView filename = Ui.text(context, "", 14, Ui.TITLE, false);
+                TextView filename = Ui.text(context, "", television ? 17 : 14, Ui.TITLE, false);
                 filename.setSingleLine();
                 filename.setEllipsize(TextUtils.TruncateAt.MIDDLE);
                 row.addView(filename, new LayoutParams(0, WRAP, 1));

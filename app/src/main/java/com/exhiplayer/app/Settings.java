@@ -2,20 +2,9 @@ package com.exhiplayer.app;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.security.keystore.KeyGenParameterSpec;
-import android.security.keystore.KeyProperties;
-import android.util.Base64;
-
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
-import java.security.KeyStore;
 import java.util.Locale;
-
-import javax.crypto.Cipher;
-import javax.crypto.KeyGenerator;
-import javax.crypto.SecretKey;
-import javax.crypto.spec.GCMParameterSpec;
 
 final class Settings {
     static final int DEFAULT_SYNC_MINUTES = 5;
@@ -45,11 +34,12 @@ final class Settings {
 
     record Loaded(Config config, boolean credentialError) {}
 
-    private static final String KEY_ALIAS = "exhiplayer.ftp.password";
     private final SharedPreferences preferences;
+    private final PasswordProtection passwordProtection;
 
     Settings(Context context) {
         preferences = context.getSharedPreferences("settings", Context.MODE_PRIVATE);
+        passwordProtection = new PasswordProtection(context);
     }
 
     Loaded load() {
@@ -57,16 +47,8 @@ final class Settings {
         boolean credentialError = false;
         try {
             String encrypted = preferences.getString("password", "");
-            if (!encrypted.isEmpty()) {
-                String[] parts = encrypted.split(":", 2);
-                Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-                cipher.init(Cipher.DECRYPT_MODE, passwordKey(),
-                        new GCMParameterSpec(128, Base64.decode(parts[0], Base64.NO_WRAP)));
-                password = new String(cipher.doFinal(Base64.decode(parts[1], Base64.NO_WRAP)),
-                        StandardCharsets.UTF_8);
-            }
-        } catch (GeneralSecurityException | IOException | IllegalArgumentException
-                 | IndexOutOfBoundsException exception) {
+            if (!encrypted.isEmpty()) password = passwordProtection.decrypt(encrypted);
+        } catch (GeneralSecurityException | IOException | IllegalArgumentException exception) {
             credentialError = true;
         }
         Source source = new Source(preferences.getString("host", ""), preferences.getInt("port", 21),
@@ -84,14 +66,7 @@ final class Settings {
 
     void save(Config config) throws GeneralSecurityException, IOException {
         Source source = config.source();
-        String encrypted = "";
-        if (!source.password().isEmpty()) {
-            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-            cipher.init(Cipher.ENCRYPT_MODE, passwordKey());
-            encrypted = Base64.encodeToString(cipher.getIV(), Base64.NO_WRAP) + ":"
-                    + Base64.encodeToString(cipher.doFinal(source.password().getBytes(
-                            StandardCharsets.UTF_8)), Base64.NO_WRAP);
-        }
+        String encrypted = source.password().isEmpty() ? "" : passwordProtection.encrypt(source.password());
         boolean saved = preferences.edit()
                 .putString("host", source.host())
                 .putInt("port", source.port())
@@ -110,19 +85,4 @@ final class Settings {
         if (!saved) throw new IOException("Settings write failed");
     }
 
-    private SecretKey passwordKey() throws GeneralSecurityException, IOException {
-        KeyStore keyStore = KeyStore.getInstance("AndroidKeyStore");
-        keyStore.load(null);
-        SecretKey key = (SecretKey) keyStore.getKey(KEY_ALIAS, null);
-        if (key != null) return key;
-
-        KeyGenerator generator = KeyGenerator.getInstance(
-                KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore");
-        generator.init(new KeyGenParameterSpec.Builder(KEY_ALIAS,
-                KeyProperties.PURPOSE_ENCRYPT | KeyProperties.PURPOSE_DECRYPT)
-                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-                .build());
-        return generator.generateKey();
-    }
 }

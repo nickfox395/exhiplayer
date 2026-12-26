@@ -1,6 +1,8 @@
 package com.exhiplayer.app;
 
+import android.content.Context;
 import android.content.pm.ActivityInfo;
+import android.content.pm.PackageManager;
 import android.content.res.Configuration;
 import android.media.AudioManager;
 import android.net.Uri;
@@ -8,6 +10,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.format.Formatter;
+import android.view.KeyEvent;
 import android.view.View;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
@@ -31,6 +34,7 @@ import androidx.media3.common.Player;
 import androidx.media3.common.Timeline;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
+import androidx.media3.session.MediaSession;
 
 import java.io.IOException;
 import java.net.ConnectException;
@@ -63,12 +67,14 @@ public final class MainActivity extends ComponentActivity {
     private PlayerScreen screen;
     private SettingsPanel panel;
     private ExoPlayer player;
+    private MediaSession mediaSession;
     private List<FtpLibrary.Video> queue = List.of();
     private FtpLibrary.Video retiringVideo;
     private String resumeVideo = "";
     private long resumePosition;
     private boolean resumePlaying;
     private boolean fullscreen;
+    private boolean television;
     private boolean muted;
     private float speed = 1;
 
@@ -77,6 +83,9 @@ public final class MainActivity extends ComponentActivity {
         super.onCreate(state);
         setVolumeControlStream(AudioManager.STREAM_MUSIC);
         WindowCompat.setDecorFitsSystemWindows(getWindow(), false);
+        television = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_TYPE_MASK)
+                == Configuration.UI_MODE_TYPE_TELEVISION
+                || getPackageManager().hasSystemFeature(PackageManager.FEATURE_LEANBACK);
         settings = new Settings(this);
         Settings.Loaded loaded = settings.load();
         config = loaded.config();
@@ -84,9 +93,13 @@ public final class MainActivity extends ComponentActivity {
         library = new FtpLibrary(this);
         catalog = library.load();
 
-        root = new FrameLayout(this);
+        root = new FrameLayout(this) {
+            @Override public boolean dispatchKeyEvent(KeyEvent event) {
+                return handleRemoteKey(event) || super.dispatchKeyEvent(event);
+            }
+        };
         root.setBackgroundColor(Ui.PAGE);
-        screen = new PlayerScreen(this);
+        screen = new PlayerScreen(this, television);
         root.addView(screen);
         setContentView(root);
         ViewCompat.setOnApplyWindowInsetsListener(root, (view, insets) -> {
@@ -109,10 +122,16 @@ public final class MainActivity extends ComponentActivity {
         });
         screen.playlist.setOnItemClickListener((parent, view, index, id) -> selectVideo(index));
         screen.playerView.setFullscreenButtonClickListener(this::setFullscreen);
+        if (television) {
+            screen.controls.setOnClickListener(view -> screen.setRemoteControls(true, fullscreen, true));
+            screen.fullscreenAction.setOnClickListener(view -> setFullscreen(true));
+        }
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
                 if (panel != null) closeSettings();
-                else if (fullscreen) setFullscreen(false);
+                else if (television && screen.remoteControlsOpen()) {
+                    screen.setRemoteControls(false, fullscreen, true);
+                } else if (fullscreen) setFullscreen(false);
                 else {
                     setEnabled(false);
                     getOnBackPressedDispatcher().onBackPressed();
@@ -142,6 +161,7 @@ public final class MainActivity extends ComponentActivity {
         } else {
             status(getString(R.string.not_configured), false);
         }
+        if (television && !fullscreen) screen.settings.requestFocus();
     }
 
     @Override
@@ -172,6 +192,7 @@ public final class MainActivity extends ComponentActivity {
             }
         });
         player.setPlaybackSpeed(speed);
+        if (television) mediaSession = new MediaSession.Builder(this, player).build();
         screen.playerView.setPlayer(player);
         applyPlaybackSettings();
         updateMute();
@@ -185,6 +206,10 @@ public final class MainActivity extends ComponentActivity {
         if (player != null) {
             capturePlayback();
             screen.playerView.setPlayer(null);
+            if (mediaSession != null) {
+                mediaSession.release();
+                mediaSession = null;
+            }
             player.release();
             player = null;
         }
@@ -218,13 +243,55 @@ public final class MainActivity extends ComponentActivity {
         super.onDestroy();
     }
 
+    @OptIn(markerClass = UnstableApi.class)
+    private boolean handleRemoteKey(KeyEvent event) {
+        if (television && panel == null && player != null && screen.playerView.getUseController()) {
+            if (screen.playerView.dispatchMediaKeyEvent(event)) return true;
+            if (fullscreen && !screen.remoteControlsOpen()) {
+                int key = event.getKeyCode();
+                boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
+                switch (key) {
+                    case KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_BUTTON_A -> {
+                        if (down && event.getRepeatCount() == 0) togglePlayback();
+                        return true;
+                    }
+                    case KeyEvent.KEYCODE_DPAD_LEFT -> {
+                        if (down) player.seekBack();
+                        return true;
+                    }
+                    case KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                        if (down) player.seekForward();
+                        return true;
+                    }
+                    case KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        if (down && event.getRepeatCount() == 0) screen.setRemoteControls(true, true, true);
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private void togglePlayback() {
+        int state = player.getPlaybackState();
+        if (player.getPlayWhenReady() && state != Player.STATE_ENDED && state != Player.STATE_IDLE) {
+            player.pause();
+        } else {
+            if (state == Player.STATE_IDLE) player.prepare();
+            if (state == Player.STATE_ENDED) player.seekToDefaultPosition();
+            player.play();
+        }
+    }
+
     private void openSettings() {
         if (panel != null) return;
         main.removeCallbacks(periodicSync);
-        panel = new SettingsPanel(this, config, this::closeSettings);
+        panel = new SettingsPanel(this, config, television, this::closeSettings);
         root.addView(panel);
         screen.setVisibility(View.INVISIBLE);
-        panel.requestFocus();
+        if (television) panel.back.requestFocus();
+        else panel.requestFocus();
         panel.test.setOnClickListener(view -> testConnection());
         panel.save.setOnClickListener(view -> saveSettings());
         panel.setBusy(operation != null);
@@ -233,11 +300,12 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void closeSettings() {
-        InputMethodManager keyboard = getSystemService(InputMethodManager.class);
+        InputMethodManager keyboard = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
         if (keyboard != null) keyboard.hideSoftInputFromWindow(panel.getWindowToken(), 0);
         root.removeView(panel);
         panel = null;
         screen.setVisibility(View.VISIBLE);
+        if (television) screen.settings.requestFocus();
         scheduleSync();
     }
 
@@ -368,8 +436,14 @@ public final class MainActivity extends ComponentActivity {
         Settings.Source source = config.source();
         screen.showSource(source, syncing, catalog.sourceId().equals(source.id()) && queue.isEmpty());
         screen.sync.setText(syncing ? R.string.cancel_sync : R.string.sync);
-        screen.sync.setEnabled(source.configured() && (operation == null
-                || (syncing && !operation.cancelled())));
+        boolean canSync = source.configured() && (operation == null || (syncing && !operation.cancelled()));
+        if (television) {
+            screen.sync.setEnabled(source.configured());
+            screen.sync.setClickable(canSync);
+            screen.sync.setAlpha(canSync ? 1 : 0.55f);
+        } else {
+            screen.sync.setEnabled(canSync);
+        }
         if (panel != null) panel.setBusy(operation != null);
     }
 
@@ -632,12 +706,15 @@ public final class MainActivity extends ComponentActivity {
         fullscreen = enabled;
         screen.arrange(enabled);
         screen.playerView.setFullscreenButtonState(enabled);
+        if (television) screen.setRemoteControls(false, enabled, true);
         WindowInsetsControllerCompat insets = WindowCompat.getInsetsController(getWindow(), root);
         insets.setSystemBarsBehavior(WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
         if (enabled) insets.hide(WindowInsetsCompat.Type.systemBars());
         else insets.show(WindowInsetsCompat.Type.systemBars());
-        setRequestedOrientation(enabled ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        if (!television) {
+            setRequestedOrientation(enabled ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    : ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
+        }
         ViewCompat.requestApplyInsets(root);
     }
 

@@ -1,10 +1,16 @@
 package com.exhiplayer.app;
 
+import android.app.AlertDialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
+import android.graphics.Rect;
 import android.text.InputType;
+import android.text.method.PasswordTransformationMethod;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.View;
+import android.view.WindowManager;
+import android.view.inputmethod.EditorInfo;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -20,11 +26,12 @@ import static com.exhiplayer.app.Ui.MATCH;
 import static com.exhiplayer.app.Ui.WRAP;
 
 final class SettingsPanel extends LinearLayout {
-    private final EditText host;
-    private final EditText port;
-    private final EditText username;
-    private final EditText password;
-    private final EditText directory;
+    private final boolean television;
+    private final TextView host;
+    private final TextView port;
+    private final TextView username;
+    private final TextView password;
+    private final TextView directory;
     private final Spinner encoding;
     private final Spinner repeat;
     private final Spinner order;
@@ -32,21 +39,25 @@ final class SettingsPanel extends LinearLayout {
     private final Switch startupSync;
     private final Switch stayAwake;
     private final Switch periodicSync;
-    private final EditText syncMinutes;
+    private final TextView syncMinutes;
     private final int savedSyncMinutes;
     private final TextView testStatus;
     final Button test;
     final Button save;
+    final Button back;
 
-    SettingsPanel(Context context, Settings.Config config, Runnable goBack) {
+    SettingsPanel(Context context, Settings.Config config, boolean television, Runnable goBack) {
         super(context);
+        this.television = television;
         setOrientation(VERTICAL);
         setBackgroundColor(Ui.PAGE);
-        setFocusableInTouchMode(true);
+        if (!television) setFocusableInTouchMode(true);
 
+        int horizontal = television ? Math.max(24, getResources().getConfiguration().screenWidthDp / 20) : 18;
+        int vertical = television ? Math.max(14, getResources().getConfiguration().screenHeightDp / 20) : 10;
         LinearLayout header = Ui.row(context);
-        Ui.padding(header, 18, 10);
-        Button back = Ui.button(context, R.string.back, false);
+        Ui.vPadding(header, horizontal, vertical, 10);
+        back = Ui.button(context, R.string.back, false);
         back.setOnClickListener(view -> goBack.run());
         header.addView(back, WRAP, WRAP);
         Ui.gap(header, 14);
@@ -55,12 +66,22 @@ final class SettingsPanel extends LinearLayout {
 
         ScrollView scroll = new ScrollView(context);
         scroll.setFillViewport(true);
-        LinearLayout body = Ui.column(context);
-        Ui.vPadding(body, 18, 2, 16);
-        scroll.addView(body, MATCH, WRAP);
+        LinearLayout content = television ? Ui.row(context) : Ui.column(context);
+        content.setGravity(Gravity.TOP);
+        Ui.vPadding(content, horizontal, 2, 16);
+        scroll.addView(content, MATCH, WRAP);
         addView(scroll, new LayoutParams(MATCH, 0, 1));
 
-        LinearLayout ftp = section(body, R.string.ftp_settings);
+        LinearLayout connection = content;
+        LinearLayout playbackAndSync = content;
+        if (television) {
+            connection = Ui.column(context);
+            playbackAndSync = Ui.column(context);
+            content.addView(connection, new LayoutParams(0, WRAP, 1.15f));
+            Ui.gap(content, 18);
+            content.addView(playbackAndSync, new LayoutParams(0, WRAP, 1));
+        }
+        LinearLayout ftp = section(connection, R.string.ftp_settings);
         Settings.Source source = config.source();
         LinearLayout address = Ui.row(context);
         LinearLayout hostCell = Ui.column(context);
@@ -99,15 +120,15 @@ final class SettingsPanel extends LinearLayout {
         testStatus.setVisibility(GONE);
         ftp.addView(testStatus, MATCH, WRAP);
 
-        Ui.gap(body, 14);
-        LinearLayout playback = section(body, R.string.loop_settings);
+        if (!television) Ui.gap(playbackAndSync, 14);
+        LinearLayout playback = section(playbackAndSync, R.string.loop_settings);
         repeat = spinner(playback, R.string.loop_mode, R.array.repeat_modes, config.repeat().ordinal());
         order = spinner(playback, R.string.play_order, R.array.play_orders, config.order().ordinal());
         autoplay = toggle(playback, R.string.autoplay, config.autoPlay());
         stayAwake = toggle(playback, R.string.stay_awake, config.stayAwake());
 
-        Ui.gap(body, 14);
-        LinearLayout sync = section(body, R.string.sync_settings);
+        Ui.gap(playbackAndSync, 14);
+        LinearLayout sync = section(playbackAndSync, R.string.sync_settings);
         startupSync = toggle(sync, R.string.startup_sync, config.startupSync());
         periodicSync = toggle(sync, R.string.periodic_sync, config.periodicSync());
         savedSyncMinutes = config.syncMinutes();
@@ -122,11 +143,36 @@ final class SettingsPanel extends LinearLayout {
         sync.addView(Ui.text(context, context.getText(R.string.periodic_sync_note), 13, Ui.MUTED, false));
 
         LinearLayout footer = Ui.row(context);
-        Ui.vPadding(footer, 18, 4, 12);
+        Ui.vPadding(footer, horizontal, 4, television ? vertical : 12);
         save = Ui.button(context, R.string.save, true);
         footer.addView(save, MATCH, WRAP);
         addView(footer, MATCH, WRAP);
-        requestFocus();
+        if (television) {
+            for (Button button : new Button[] {back, test, save}) {
+                button.setId(View.generateViewId());
+                button.setFocusable(true);
+                button.setTextSize(16);
+                Ui.showRemoteFocus(button, 12);
+            }
+            back.setNextFocusDownId(host.getId());
+            host.setNextFocusRightId(port.getId());
+            port.setNextFocusLeftId(host.getId());
+            username.setNextFocusRightId(password.getId());
+            password.setNextFocusLeftId(username.getId());
+            // ScrollView consumes arrow navigation before the window can reach the fixed footer.
+            test.setOnKeyListener((view, key, event) -> moveToSave(key, event));
+            syncMinutes.setOnKeyListener((view, key, event) -> moveToSave(key, event));
+            periodicSync.setOnKeyListener((view, key, event) ->
+                    !periodicSync.isChecked() && moveToSave(key, event));
+        } else {
+            requestFocus();
+        }
+    }
+
+    private boolean moveToSave(int key, KeyEvent event) {
+        if (key != KeyEvent.KEYCODE_DPAD_DOWN) return false;
+        if (event.getAction() == KeyEvent.ACTION_DOWN) save.requestFocus();
+        return true;
     }
 
     Settings.Config read() {
@@ -183,11 +229,22 @@ final class SettingsPanel extends LinearLayout {
         testStatus.setTextColor(error ? Ui.ERROR : Ui.MUTED);
         testStatus.setVisibility(status.isEmpty() ? GONE : VISIBLE);
         Ui.vPadding(testStatus, 0, 8, 0);
+        if (television && !status.isEmpty() && test.hasFocus()) {
+            testStatus.post(() -> testStatus.requestRectangleOnScreen(
+                    new Rect(0, 0, testStatus.getWidth(), testStatus.getHeight())));
+        }
     }
 
     void setBusy(boolean busy) {
-        test.setEnabled(!busy);
-        save.setEnabled(!busy);
+        if (television) {
+            test.setClickable(!busy);
+            save.setClickable(!busy);
+            test.setAlpha(busy ? 0.55f : 1);
+            save.setAlpha(busy ? 0.55f : 1);
+        } else {
+            test.setEnabled(!busy);
+            save.setEnabled(!busy);
+        }
     }
 
     private LinearLayout section(LinearLayout parent, int heading) {
@@ -210,17 +267,27 @@ final class SettingsPanel extends LinearLayout {
         return text;
     }
 
-    private EditText input(LinearLayout parent, int label, int hint, String value, int type) {
+    private TextView input(LinearLayout parent, int label, int hint, String value, int type) {
         TextView caption = label(parent, label);
         Context context = getContext();
-        EditText edit = new EditText(context);
+        TextView edit = television ? new TextView(context) : new EditText(context);
         edit.setId(View.generateViewId());
         caption.setLabelFor(edit.getId());
         edit.setTextSize(16);
         edit.setTextColor(Ui.TITLE);
         edit.setHintTextColor(Ui.MUTED);
         edit.setSingleLine(true);
-        edit.setInputType(type);
+        if (television) {
+            edit.setGravity(Gravity.CENTER_VERTICAL);
+            edit.setEllipsize(android.text.TextUtils.TruncateAt.END);
+            boolean secret = (type & InputType.TYPE_MASK_VARIATION) == InputType.TYPE_TEXT_VARIATION_PASSWORD;
+            if (secret) edit.setTransformationMethod(PasswordTransformationMethod.getInstance());
+            edit.setFocusable(true);
+            edit.setOnClickListener(view -> editWithRemote(edit, label, hint, type));
+            Ui.showRemoteFocus(edit, 9);
+        } else {
+            edit.setInputType(type);
+        }
         edit.setText(value);
         if (hint != 0) edit.setHint(hint);
         edit.setBackground(Ui.box(context, Ui.FIELD, Ui.OUTLINE, 9));
@@ -229,13 +296,59 @@ final class SettingsPanel extends LinearLayout {
         return edit;
     }
 
+    private void editWithRemote(TextView value, int label, int hint, int type) {
+        Context context = getContext();
+        LinearLayout content = Ui.column(context);
+        Ui.vPadding(content, 24, 6, 0);
+        EditText editor = new EditText(context);
+        editor.setSingleLine(true);
+        editor.setInputType(type);
+        editor.setImeOptions(EditorInfo.IME_ACTION_DONE | EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        editor.setText(value.getText());
+        editor.setSelectAllOnFocus(true);
+        if (hint != 0) editor.setHint(hint);
+        content.addView(editor, MATCH, WRAP);
+
+        AlertDialog dialog = new AlertDialog.Builder(context)
+                .setTitle(label)
+                .setView(content)
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.confirm, (window, action) -> setRemoteValue(value, editor))
+                .create();
+        editor.setOnEditorActionListener((view, action, event) -> {
+            if (action != EditorInfo.IME_ACTION_DONE) return false;
+            setRemoteValue(value, editor);
+            dialog.dismiss();
+            return true;
+        });
+        dialog.setOnShowListener(window -> {
+            Ui.showRemoteFocus(dialog.getButton(AlertDialog.BUTTON_POSITIVE), 8);
+            Ui.showRemoteFocus(dialog.getButton(AlertDialog.BUTTON_NEGATIVE), 8);
+            editor.requestFocus();
+            editor.selectAll();
+        });
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE
+                | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        dialog.show();
+    }
+
+    private void setRemoteValue(TextView value, EditText editor) {
+        value.setText(editor.getText().toString());
+        value.setError(null);
+    }
+
     private Spinner spinner(LinearLayout parent, int label, int entries, int selection) {
         TextView caption = label(parent, label);
         Context context = getContext();
-        Spinner spinner = new Spinner(context, Spinner.MODE_DROPDOWN);
+        Spinner spinner = new Spinner(context, television ? Spinner.MODE_DIALOG : Spinner.MODE_DROPDOWN);
         spinner.setId(View.generateViewId());
         caption.setLabelFor(spinner.getId());
-        spinner.setPopupBackgroundDrawable(Ui.box(context, Ui.CARD, Ui.OUTLINE, 8));
+        if (television) {
+            spinner.setPrompt(getContext().getText(label));
+            Ui.showRemoteFocus(spinner, 9);
+        } else {
+            spinner.setPopupBackgroundDrawable(Ui.box(context, Ui.CARD, Ui.OUTLINE, 8));
+        }
         ArrayAdapter<CharSequence> values = ArrayAdapter.createFromResource(context, entries,
                 android.R.layout.simple_spinner_item);
         values.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
@@ -253,17 +366,21 @@ final class SettingsPanel extends LinearLayout {
         toggle.setTextColor(Ui.TITLE);
         toggle.setGravity(Gravity.CENTER_VERTICAL);
         toggle.setChecked(checked);
+        if (television) Ui.showRemoteFocus(toggle, 9);
         parent.addView(toggle, MATCH, Ui.dp(getContext(), 48));
         return toggle;
     }
 
-    private Settings.Config invalid(EditText field, int message) {
+    private Settings.Config invalid(TextView field, int message) {
         field.setError(getContext().getText(message));
         field.requestFocus();
         return null;
     }
 
     private static boolean hasControlCharacters(String text) {
-        return text.chars().anyMatch(Character::isISOControl);
+        for (int index = 0; index < text.length(); index++) {
+            if (Character.isISOControl(text.charAt(index))) return true;
+        }
+        return false;
     }
 }
