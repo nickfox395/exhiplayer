@@ -36,6 +36,7 @@ import androidx.media3.common.util.UnstableApi;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.session.MediaSession;
 
+import java.io.File;
 import java.io.IOException;
 import java.net.ConnectException;
 import java.net.NoRouteToHostException;
@@ -52,6 +53,9 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 
 public final class MainActivity extends ComponentActivity {
+    private record DirectoryPreview(FtpVideoPreview view, FtpLibrary.Operation request, File file,
+                                    int directoryRow, boolean restoreMain, boolean resumeMain) {}
+
     private static final ExecutorService WORKER = Executors.newSingleThreadExecutor();
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable periodicSync = this::startSync;
@@ -67,6 +71,7 @@ public final class MainActivity extends ComponentActivity {
     private PlayerScreen screen;
     private SettingsPanel panel;
     private FtpDirectoryPanel directoryPanel;
+    private DirectoryPreview preview;
     private ExoPlayer player;
     private MediaSession mediaSession;
     private List<FtpLibrary.Video> queue = List.of();
@@ -129,7 +134,8 @@ public final class MainActivity extends ComponentActivity {
         }
         getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
             @Override public void handleOnBackPressed() {
-                if (directoryPanel != null) closeDirectoryBrowser();
+                if (preview != null) closeVideoPreview(true);
+                else if (directoryPanel != null) closeDirectoryBrowser();
                 else if (panel != null) closeSettings();
                 else if (television && screen.remoteControlsOpen()) {
                     screen.setRemoteControls(false, fullscreen, true);
@@ -205,8 +211,11 @@ public final class MainActivity extends ComponentActivity {
     @Override
     protected void onStop() {
         main.removeCallbacks(periodicSync);
+        DirectoryPreview stoppedPreview = preview;
+        if (stoppedPreview != null) closeVideoPreview(false);
         if (player != null) {
             capturePlayback();
+            if (stoppedPreview != null && stoppedPreview.resumeMain()) resumePlaying = true;
             screen.playerView.setPlayer(null);
             if (mediaSession != null) {
                 mediaSession.release();
@@ -224,7 +233,7 @@ public final class MainActivity extends ComponentActivity {
         capturePlayback();
         state.putString("video", resumeVideo);
         state.putLong("position", resumePosition);
-        state.putBoolean("playing", resumePlaying);
+        state.putBoolean("playing", resumePlaying || (preview != null && preview.resumeMain()));
         state.putBoolean("muted", muted);
         state.putBoolean("fullscreen", fullscreen);
         state.putFloat("speed", speed);
@@ -247,6 +256,7 @@ public final class MainActivity extends ComponentActivity {
 
     @OptIn(markerClass = UnstableApi.class)
     private boolean handleRemoteKey(KeyEvent event) {
+        if (television && preview != null) return preview.view().handleMediaKey(event);
         if (television && panel == null && player != null && screen.playerView.getUseController()) {
             if (screen.playerView.dispatchMediaKeyEvent(event)) return true;
             if (fullscreen && !screen.remoteControlsOpen()) {
@@ -349,6 +359,7 @@ public final class MainActivity extends ComponentActivity {
         browser.entries.setOnItemClickListener((parent, row, index, id) -> {
             FtpDirectoryPanel.Entry entry = (FtpDirectoryPanel.Entry) parent.getItemAtPosition(index);
             if (entry.directory()) loadDirectory(entry.name());
+            else openVideoPreview(entry.name(), index);
         });
         panel.setVisibility(View.INVISIBLE);
         root.addView(browser);
@@ -391,6 +402,78 @@ public final class MainActivity extends ComponentActivity {
         panel.setVisibility(View.VISIBLE);
         if (television) panel.browse.requestFocus();
         refreshSource();
+    }
+
+    private void openVideoPreview(String filename, int row) {
+        if (preview != null || operation != null || directoryPanel == null || directoryPanel.current() == null) return;
+        Settings.Source source = directoryPanel.login.withDirectory(directoryPanel.current().path());
+        FtpLibrary.Operation request = new FtpLibrary.Operation();
+        File file = library.newPreviewFile();
+        FtpVideoPreview view = new FtpVideoPreview(this, filename, television, this::updateAwake);
+        boolean restoreMain = player != null && player.getPlaybackState() != Player.STATE_IDLE;
+        boolean resumeMain = restoreMain && player.getPlayWhenReady()
+                && player.getPlaybackState() != Player.STATE_ENDED;
+        // Release the previous decoder while previewing, including on TVs with one hardware decoder.
+        if (restoreMain) {
+            player.pause();
+            player.stop();
+        }
+
+        DirectoryPreview opening = new DirectoryPreview(view, request, file, row, restoreMain, resumeMain);
+        preview = opening;
+        operation = request;
+        directoryPanel.setVisibility(View.INVISIBLE);
+        root.addView(view);
+        view.back.setOnClickListener(button -> closeVideoPreview(true));
+        if (television) view.back.requestFocus();
+        if (mediaSession != null) mediaSession.setPlayer(view.player);
+        refreshSource();
+        updateAwake();
+
+        WORKER.execute(() -> {
+            try {
+                library.downloadPreview(source, filename, file, request, (bytes, size) ->
+                        main.post(() -> {
+                            if (preview == opening && operation == request) view.showProgress(bytes, size);
+                        }));
+                main.post(() -> {
+                    if (complete(request) && preview == opening) view.playFile(file, muted);
+                });
+            } catch (IOException | RuntimeException exception) {
+                main.post(() -> {
+                    if (complete(request) && preview == opening) {
+                        view.showError(getString(R.string.ftp_preview_failed, connectionError(exception)));
+                        updateAwake();
+                    }
+                });
+            }
+        });
+    }
+
+    private void closeVideoPreview(boolean returningToDirectory) {
+        DirectoryPreview closing = preview;
+        if (closing == null) return;
+        preview = null;
+        if (operation == closing.request()) {
+            operation.cancel();
+            operation = null;
+        }
+        if (mediaSession != null) mediaSession.setPlayer(player);
+        closing.view().release();
+        root.removeView(closing.view());
+        WORKER.execute(() -> closing.file().delete());
+
+        directoryPanel.setVisibility(View.VISIBLE);
+        if (returningToDirectory) {
+            directoryPanel.entries.requestFocus();
+            directoryPanel.entries.setSelection(closing.directoryRow());
+            if (closing.restoreMain() && player != null) {
+                player.prepare();
+                player.setPlayWhenReady(closing.resumeMain());
+            }
+        }
+        refreshSource();
+        updateAwake();
     }
 
     private void confirmDirectory() {
@@ -736,9 +819,11 @@ public final class MainActivity extends ComponentActivity {
     }
 
     private void updateAwake() {
-        boolean active = player != null && player.getPlayWhenReady()
-                && (player.getPlaybackState() == Player.STATE_READY
-                || player.getPlaybackState() == Player.STATE_BUFFERING);
+        Player activePlayer = preview == null ? player : preview.view().player;
+        boolean active = (preview != null && operation == preview.request())
+                || (activePlayer != null && activePlayer.getPlayWhenReady()
+                && (activePlayer.getPlaybackState() == Player.STATE_READY
+                || activePlayer.getPlaybackState() == Player.STATE_BUFFERING));
         if (config.stayAwake() && active) getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         else getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
     }

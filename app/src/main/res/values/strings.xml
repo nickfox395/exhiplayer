@@ -51,7 +51,11 @@
     <string name="ftp_browse_error">浏览失败 · %1$s</string>
     <string name="ftp_directory_contents">%1$d 个子目录 · %2$d 个视频</string>
     <string name="ftp_entry_directory">目录 ›</string>
-    <string name="ftp_entry_video">视频</string>
+    <string name="ftp_entry_video">预览 ›</string>
+    <string name="ftp_preview_title">预览 · %1$s</string>
+    <string name="ftp_preview_downloading">正在下载所选视频…</string>
+    <string name="ftp_preview_failed">预览失败 · %1$s</string>
+    <string name="ftp_preview_play_failed">此视频无法播放。请按返回键回到目录。</string>
     <string name="ftp_encoding">文件名编码</string>
     <string name="loop_mode">循环方式</string>
     <string name="play_order">播放顺序</string>

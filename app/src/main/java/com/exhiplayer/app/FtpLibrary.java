@@ -86,10 +86,12 @@ final class FtpLibrary {
     }
 
     private final File videos;
+    private final File previews;
     private final AtomicFile manifest;
 
     FtpLibrary(Context context) {
         videos = new File(context.getFilesDir(), "ftp-videos");
+        previews = new File(context.getCacheDir(), "ftp-previews");
         manifest = new AtomicFile(new File(context.getFilesDir(), "ftp-catalog.json"));
     }
 
@@ -160,6 +162,44 @@ final class FtpLibrary {
         return List.copyOf(sorted);
     }
 
+    File newPreviewFile() {
+        return new File(previews, UUID.randomUUID() + ".video");
+    }
+
+    void downloadPreview(Settings.Source source, String name, File destination, Operation operation,
+                         FileProgress progress) throws IOException {
+        operation.check();
+        if (!isEntryName(name)) throw new Failure("无效的视频文件名。");
+        if (!previews.isDirectory() && !previews.mkdirs()) {
+            throw new Failure("无法创建预览缓存目录。");
+        }
+        // Reclaim incomplete previews left behind if Android stopped the app during a download.
+        File[] staleFiles = previews.listFiles();
+        if (staleFiles != null) {
+            long cutoff = System.currentTimeMillis() - Duration.ofDays(1).toMillis();
+            for (File stale : staleFiles) {
+                if (stale.isFile() && stale.lastModified() < cutoff) stale.delete();
+            }
+        }
+        FTPClient ftp = logIn(source, operation);
+        try {
+            changeDirectory(ftp, source.directory());
+            operation.check();
+            String sizeReply = ftp.getSize(name);
+            long size = -1;
+            if (sizeReply != null) {
+                try {
+                    size = Long.parseLong(sizeReply.trim());
+                } catch (NumberFormatException ignored) {
+                    // Some servers do not report a usable size.
+                }
+            }
+            downloadWithRetry(ftp, new RemoteVideo(name, size, 0), destination, operation, progress);
+        } finally {
+            disconnect(ftp);
+        }
+    }
+
     Catalog sync(Settings.Source source, Operation operation, Progress progress) throws IOException {
         Catalog previous = load();
         if (!videos.isDirectory() && !videos.mkdirs()) {
@@ -188,10 +228,12 @@ final class FtpLibrary {
                     progress.update(number, count, remote.name(), true, cached.size(), cached.size());
                     result.add(cached);
                 } else {
-                    Video video = downloadWithRetry(ftp, remote, operation,
+                    File destination = new File(videos, UUID.randomUUID() + ".video");
+                    downloadWithRetry(ftp, remote, destination, operation,
                             (bytes, size) -> progress.update(number, count, remote.name(), false, bytes, size));
-                    downloaded.add(file(video));
-                    result.add(video);
+                    downloaded.add(destination);
+                    result.add(new Video(remote.name(), destination.getName(), destination.length(),
+                            remote.modified()));
                 }
             }
             operation.check();
@@ -310,30 +352,30 @@ final class FtpLibrary {
         return new ArrayList<>(entries.values());
     }
 
-    private interface FileProgress {
+    interface FileProgress {
         void update(long bytes, long size);
     }
 
-    private Video downloadWithRetry(FTPClient ftp, RemoteVideo remote, Operation operation,
+    private void downloadWithRetry(FTPClient ftp, RemoteVideo remote, File destination, Operation operation,
                                     FileProgress progress) throws IOException {
+        operation.check();
         progress.update(0, remote.size());
         try {
-            return download(ftp, remote, operation, progress);
+            download(ftp, remote, destination, operation, progress);
         } catch (IncompleteDownload exception) {
             operation.check();
             progress.update(0, remote.size());
-            return download(ftp, remote, operation, progress);
+            download(ftp, remote, destination, operation, progress);
         }
     }
 
-    private Video download(FTPClient ftp, RemoteVideo remote, Operation operation,
-                           FileProgress progress) throws IOException {
-        if (remote.size() > videos.getUsableSpace()) {
+    private void download(FTPClient ftp, RemoteVideo remote, File destination, Operation operation,
+                          FileProgress progress) throws IOException {
+        File directory = destination.getParentFile();
+        if (remote.size() > directory.getUsableSpace()) {
             throw new Failure("本地空间不足，无法下载 " + remote.name() + "。");
         }
-        String name = UUID.randomUUID() + ".video";
-        File partial = new File(videos, name + ".part");
-        File complete = new File(videos, name);
+        File partial = new File(directory, destination.getName() + ".part");
         try {
             try (FileOutputStream stream = new FileOutputStream(partial);
                  BufferedOutputStream buffer = new BufferedOutputStream(stream, 64 * 1024)) {
@@ -371,11 +413,10 @@ final class FtpLibrary {
             if (length == 0 || (remote.size() >= 0 && length != remote.size())) {
                 throw new IncompleteDownload(remote, length);
             }
-            if (!partial.renameTo(complete)) {
+            if (!partial.renameTo(destination)) {
                 throw new Failure("无法保存本地视频 · " + remote.name());
             }
             progress.update(length, remote.size());
-            return new Video(remote.name(), name, length, remote.modified());
         } finally {
             if (partial.exists()) partial.delete();
         }
