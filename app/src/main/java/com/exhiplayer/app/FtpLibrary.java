@@ -42,7 +42,7 @@ final class FtpLibrary {
     record Catalog(String sourceId, List<Video> videos) {
         static final Catalog EMPTY = new Catalog("", List.of());
     }
-    record Directory(String path, List<String> children, int videoCount) {
+    record Directory(String path, List<String> children, List<String> videos) {
         boolean isRoot() {
             return "/".equals(path) || "\\".equals(path) || path.matches("[a-zA-Z]:[/\\\\]?");
         }
@@ -148,12 +148,16 @@ final class FtpLibrary {
                 if (file.isDirectory()) folders.add(name);
                 else if (isVideo(file)) videosInDirectory.add(name);
             }
-            List<String> sorted = new ArrayList<>(folders);
-            sorted.sort(String.CASE_INSENSITIVE_ORDER.thenComparing(Comparator.naturalOrder()));
-            return new Directory(path, List.copyOf(sorted), videosInDirectory.size());
+            return new Directory(path, sortedNames(folders), sortedNames(videosInDirectory));
         } finally {
             disconnect(ftp);
         }
+    }
+
+    private static List<String> sortedNames(Set<String> names) {
+        List<String> sorted = new ArrayList<>(names);
+        sorted.sort(String.CASE_INSENSITIVE_ORDER.thenComparing(Comparator.naturalOrder()));
+        return List.copyOf(sorted);
     }
 
     Catalog sync(Settings.Source source, Operation operation, Progress progress) throws IOException {

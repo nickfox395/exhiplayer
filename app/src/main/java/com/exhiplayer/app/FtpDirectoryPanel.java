@@ -18,16 +18,18 @@ import static com.exhiplayer.app.Ui.MATCH;
 import static com.exhiplayer.app.Ui.WRAP;
 
 final class FtpDirectoryPanel extends LinearLayout {
+    record Entry(String name, boolean directory) {}
+
     final Settings.Source login;
     final Button back;
     final Button up;
     final Button confirm;
-    final ListView folders;
+    final ListView entries;
     private final boolean television;
     private final TextView location;
     private final TextView status;
     private final ProgressBar progress;
-    private final ArrayAdapter<String> rows;
+    private final ArrayAdapter<Entry> rows;
     private FtpLibrary.Directory current;
 
     FtpDirectoryPanel(Context context, Settings.Source login, boolean television) {
@@ -70,26 +72,36 @@ final class FtpDirectoryPanel extends LinearLayout {
         card.addView(progress, MATCH, Ui.dp(context, 8));
         Ui.gap(card, 5);
 
-        folders = new ListView(context);
-        folders.setDivider(null);
-        folders.setSelector(android.R.color.transparent);
-        rows = new ArrayAdapter<String>(context, android.R.layout.simple_list_item_1) {
+        entries = new ListView(context);
+        entries.setDivider(null);
+        entries.setSelector(android.R.color.transparent);
+        rows = new ArrayAdapter<Entry>(context, android.R.layout.simple_list_item_1) {
             @Override
             public View getView(int position, View recycled, ViewGroup parent) {
-                TextView row = recycled == null ? Ui.text(context, "", television ? 19 : 16, Ui.TITLE, false)
-                        : (TextView) recycled;
-                row.setText(getItem(position));
-                row.setGravity(android.view.Gravity.CENTER_VERTICAL);
-                row.setSingleLine();
-                row.setMinimumHeight(Ui.dp(context, television ? 54 : 48));
-                row.setEllipsize(TextUtils.TruncateAt.MIDDLE);
-                row.setBackground(Ui.ripple(context, Color.TRANSPARENT, 0, 8));
-                Ui.padding(row, 12, 2);
+                LinearLayout row;
+                if (recycled == null) {
+                    row = Ui.row(context);
+                    row.setMinimumHeight(Ui.dp(context, television ? 54 : 48));
+                    Ui.padding(row, 12, 6);
+                    row.addView(Ui.text(context, "", television ? 19 : 16, Ui.TITLE, false),
+                            new LayoutParams(0, WRAP, 1));
+                    Ui.gap(row, 12);
+                    row.addView(Ui.text(context, "", television ? 15 : 13, Ui.MUTED, false), WRAP, WRAP);
+                } else {
+                    row = (LinearLayout) recycled;
+                }
+                Entry entry = getItem(position);
+                TextView name = (TextView) row.getChildAt(0);
+                TextView type = (TextView) row.getChildAt(2);
+                name.setText(entry.name());
+                type.setText(entry.directory() ? R.string.ftp_entry_directory : R.string.ftp_entry_video);
+                type.setTextColor(entry.directory() ? Ui.ACCENT : Ui.MUTED);
+                row.setBackground(entry.directory() ? Ui.ripple(context, Color.TRANSPARENT, 0, 8) : null);
                 return row;
             }
         };
-        folders.setAdapter(rows);
-        card.addView(folders, new LayoutParams(MATCH, 0, 1));
+        entries.setAdapter(rows);
+        card.addView(entries, new LayoutParams(MATCH, 0, 1));
         Ui.gap(this, 10);
 
         LinearLayout actions = Ui.row(context);
@@ -107,18 +119,18 @@ final class FtpDirectoryPanel extends LinearLayout {
                 button.setTextSize(16);
                 Ui.showRemoteFocus(button, 12);
             }
-            folders.setId(View.generateViewId());
-            folders.setDrawSelectorOnTop(true);
-            folders.setOnFocusChangeListener((view, focused) -> {
-                if (focused) folders.setSelector(Ui.focusBorder(context, 8));
-                else folders.setSelector(android.R.color.transparent);
+            entries.setId(View.generateViewId());
+            entries.setDrawSelectorOnTop(true);
+            entries.setOnFocusChangeListener((view, focused) -> {
+                if (focused) entries.setSelector(Ui.focusBorder(context, 8));
+                else entries.setSelector(android.R.color.transparent);
             });
-            folders.setNextFocusRightId(confirm.getId());
-            folders.setNextFocusDownId(confirm.getId());
-            folders.setNextFocusUpId(back.getId());
+            entries.setNextFocusRightId(confirm.getId());
+            entries.setNextFocusDownId(confirm.getId());
+            entries.setNextFocusUpId(back.getId());
             up.setNextFocusRightId(confirm.getId());
             confirm.setNextFocusLeftId(up.getId());
-            confirm.setNextFocusUpId(folders.getId());
+            confirm.setNextFocusUpId(entries.getId());
         }
         updateButtons(false);
     }
@@ -138,23 +150,26 @@ final class FtpDirectoryPanel extends LinearLayout {
         current = directory;
         location.setText(getResources().getString(R.string.ftp_current_directory, directory.path()));
         List<String> children = directory.children();
+        List<String> videos = directory.videos();
         rows.setNotifyOnChange(false);
         rows.clear();
-        rows.addAll(children);
+        for (String name : children) rows.add(new Entry(name, true));
+        for (String name : videos) rows.add(new Entry(name, false));
         rows.notifyDataSetChanged();
         status.setText(getResources().getString(R.string.ftp_directory_contents,
-                children.size(), directory.videoCount()));
+                children.size(), videos.size()));
         status.setTextColor(Ui.MUTED);
         progress.setVisibility(GONE);
         updateButtons(false);
+        entries.setSelection(0);
         if (television) {
-            folders.setFocusable(!children.isEmpty());
-            back.setNextFocusDownId(children.isEmpty() ? confirm.getId() : folders.getId());
+            boolean hasEntries = !children.isEmpty() || !videos.isEmpty();
+            entries.setFocusable(hasEntries);
+            back.setNextFocusDownId(hasEntries ? entries.getId() : confirm.getId());
             if (children.isEmpty()) {
                 confirm.requestFocus();
             } else {
-                folders.setSelection(0);
-                folders.requestFocus();
+                entries.requestFocus();
             }
         }
     }

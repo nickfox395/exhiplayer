@@ -346,8 +346,10 @@ public final class MainActivity extends ComponentActivity {
         browser.back.setOnClickListener(view -> closeDirectoryBrowser());
         browser.up.setOnClickListener(view -> loadDirectory(".."));
         browser.confirm.setOnClickListener(view -> confirmDirectory());
-        browser.folders.setOnItemClickListener((parent, row, index, id) ->
-                loadDirectory((String) parent.getItemAtPosition(index)));
+        browser.entries.setOnItemClickListener((parent, row, index, id) -> {
+            FtpDirectoryPanel.Entry entry = (FtpDirectoryPanel.Entry) parent.getItemAtPosition(index);
+            if (entry.directory()) loadDirectory(entry.name());
+        });
         panel.setVisibility(View.INVISIBLE);
         root.addView(browser);
         if (television) browser.back.requestFocus();
